@@ -187,32 +187,83 @@ tail -f pipeline.log
 Use `--no-progress` to suppress bars. This does not change sample selection, model
 requests, output schema, or checkpoint compatibility.
 
-### Supplied legal-data configuration
+### Legal data: 100,000 single-turn, multi-hop samples
 
-`config/legal.yaml` is a copy of the supplied config with progress enabled and the
-unsupported `verify_ssl` entries removed. The original corpus field mapping
-(`content`, `lawId`), paths, model names, target count, tools, and concurrency remain.
-The supplied URLs use HTTP, so there is no TLS certificate to verify. Unsupported
-provider fields now fail at startup before expensive preparation.
+`config/legal.yaml` targets 100,000 saved conversations with one user question and
+at least three valid `search` rounds before the final answer. The supplied corpus
+mapping (`content`, `lawId`), paths, model names, tools, and concurrency remain.
+The new experiment name is `legal_sdg_1turn_multihop_100k` so old seeds/checkpoints
+are not reused for this changed generation behavior.
 
 ```bash
 python -u pipeline.py --config config/legal.yaml --stage all --progress
 ```
 
-Embeddings are used to group source documents for question synthesis and to deduplicate/
-cluster questions. Tool simulation is a later, separate operation. With an empty
-resolved `retrieval.endpoint`, tool responses come from `aux_response_model`; this
-does not skip preparation embeddings. `RETRIEVAL_ENDPOINT` in the environment can
-override that empty default. The coarse embedder defaults to the local MiniLM model;
-`query_prep.dedup.embed_model` configures query preparation only, not the coarse model.
+The count and hop settings are explicit:
 
-The supplied `n_queries: 100000`, `coarse.enabled: true`, default candidate pool of
-10,000, and default three rounds can attempt at most 30,000 source-seeded questions
-before failures/deduplication. To reach the larger target, explicitly increase
-`coarse.candidate_size` / `max_rounds` or disable the optional coarse sampling stage.
-The code logs this capacity mismatch. The supplied 64 processes x 8 concurrency allow
-512 concurrent conversations; `query_gen.max_workers: 256` applies to question synthesis.
-Neither increases the speed of the earlier serial embedding batches or CPU clustering.
+```yaml
+query_gen:
+  n_queries: 120000
+  coarse: {enabled: false}
+  max_rounds: 10
+  kind_weights: {multi_hop: 1}
+  require_multi_hop: true
+  multi_hop_chunks: 3
+  cross_doc: true
+  clustering: {algo: kmeans, k: 512}
+query_prep:
+  dedup: {threshold: 1.0}  # exact dedup; semantic near-duplicate removal is off
+  sample: {n_target: 100000}
+engine:
+  num_samples: 100000
+  min_turns: 1
+  max_turns: 1
+  min_hops: 3
+  max_steps: 12
+  force_first_tool: true
+  strict_min_hops: true
+  allow_clarify: false
+```
+
+Question synthesis targets 120,000 questions to provide a reserve before selecting
+100,000 distinct seeds. Coarse sampling is off, removing its default 10,000-record
+cap; the main embedding/clustering remains. Strict multi-hop question generation
+rejects factual/singleton fallbacks and requires at least two mapped document IDs.
+The cluster count is capped for small smoke batches so groups can still contain
+multiple documents. Top-up is bounded to ten rounds. Exact deduplication uses the
+existing `threshold: 1.0` behavior to avoid the quadratic semantic-dedup pass at this
+scale; semantically similar but differently worded questions can remain. Query
+clustering still uses the local MiniLM model configured in `query_prep`.
+
+`engine.num_samples` caps selected seeds and requires that many distinct prepared
+questions before expensive conversation generation. A successful full run in this
+fresh experiment saves 100,000 non-empty raw conversations. If source/round capacity
+or preparation is insufficient, the run reports the shortfall instead of claiming
+the target is complete. The 20,000 reserve does not guarantee that an arbitrarily
+small corpus or failing endpoint can supply the target. Increase input data,
+`query_gen.n_queries`, or `max_rounds` when preparation reports a shortfall.
+
+`strict_min_hops` is opt-in. Until the minimum is met, the assistant receives only
+configured retrieval-tool schemas (`search` here) and required tool choice. Invalid
+arguments and unrelated memory calls do not count. If a server ignores required
+tool choice and answers early, the code retries within `max_steps`; exhausting the
+budget leaves the sample unfinished. Empty final conversations also remain
+unfinished in fixed-size runs. Re-run the same command to retry those samples while
+retaining completed rows. No extra LLM judge is used. Other configs keep the original
+hop behavior unless they enable this flag.
+
+One user turn may include several assistant tool-call messages, tool results, and a
+final assistant answer. With an empty resolved `retrieval.endpoint`, `search` responses
+are simulated by `aux_response_model`; three hops then mean three simulated search
+rounds, not verified retrieval from three distinct documents. `RETRIEVAL_ENDPOINT`
+in the environment can enable the HTTP retrieval backend instead.
+
+The supplied 64 processes x 8 concurrency allow 512 concurrent conversations;
+`query_gen.max_workers: 256` applies to question synthesis. Tqdm shows the 100,000
+selected conversation records and restores completed counts on resume. `--limit N`
+temporarily caps the count for a smoke test; use a different `exp_name` for a full
+run if that smoke test prepared fewer seeds. Keep the same experiment name for
+ordinary cancel/resume.
 
 ### Query generation flow
 

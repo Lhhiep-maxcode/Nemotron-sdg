@@ -16,7 +16,7 @@
 # All run artifacts land under experiments/<exp_name>/output/ :
 #   query_gen -> queries.jsonl  ->  query_prep -> seeds.jsonl  ->
 #   generate  -> raw.jsonl       ->  evaluate   -> sft.jsonl + summary.json
-exp_name: legal_sdg                               # names the experiment folder (reuse resumes generation)
+exp_name: legal_sdg_1turn_multihop_100k             # fresh experiment; re-run this name to resume
 exp_root: ../legal_sdg
 progress: true                                    # stage logs and tqdm progress bars
 
@@ -31,10 +31,16 @@ query_gen:
     id_field: lawId
     doc_id_field: lawId
 
-  n_queries: 100000                                 # THE knob — cluster count & pool size derive from it
+  n_queries: 120000                               # reserve questions before exact dedup + selecting 100k seeds
   max_workers: 256                                 # concurrency
   validate: false                                 # no answerability gate (quality is judged downstream)
-  coarse: {enabled: true}                         # MiniLM coarse pre-clustering for topic diversity
+  coarse: {enabled: false}                        # remove the default 10k candidate cap
+  max_rounds: 10                                  # bounded top-up attempts for failed/duplicate questions
+  kind_weights: {multi_hop: 1}                     # only multi-hop questions
+  require_multi_hop: true                         # reject singleton/factual fallbacks
+  multi_hop_chunks: 3
+  cross_doc: true
+  clustering: {algo: kmeans, k: 512}               # keep groups large enough for cross-document questions
 
   embedding:                                      # hosted embedding model
     backend: cohere                               # cohere (/v2/embed) | nim (/v1/embeddings) | minilm (local)
@@ -54,14 +60,14 @@ query_gen:
 query_prep:
   query_field: query
   dedup:
-    threshold: 0.92                               # cosine >= this collapses near-duplicates
+    threshold: 1.0                                # exact dedup only; avoids quadratic semantic dedup at 100k
     embed_model: /workspace/storage-shared/models/all-MiniLM-L6-v2
   clustering:
     algo: kmeans                                  # kmeans | hdbscan | agglomerative
     k: null                                       # null => heuristic
     min_cluster_size: 5                           # hdbscan only
   sample:
-    n_target: null                                # null => keep all (query_gen.n_queries is the count when it runs)
+    n_target: 100000                               # select exactly this many seeds when available
     seed: 7
 
 # ── persona — one constant persona per trajectory ─────────────────────────────
@@ -157,6 +163,7 @@ tools:
 # ── engine — seeds -> raw trajectories ────────────────────────────────────────
 engine:
   resume: if_possible                             # never | if_possible | always; resumes individual samples
+  num_samples: 100000                             # require 100k prepared seeds and non-empty saved results
   column_name: conversation_messages
   metadata_fields: [cluster_id, hops_taken, conversation_status, trajectory_judgment, retrieval_log,
                     compression, persona]
@@ -166,7 +173,7 @@ engine:
   # max_parallel_workers: 8                        # legacy fallback if concurrency_per_process is absent
   # buffer_size: 100                               # DD batch size; completed samples save independently
 
-  # length: center-weighted, so 3-6 averages ~4-5 turns
+  # one user question, several tool hops, one final assistant answer
   min_turns: 1
   max_turns: 1
   # depth: search rounds (hops) per turn
@@ -175,8 +182,9 @@ engine:
 
   max_correction_attempts: 3
   max_tool_calls_per_turn: 1                       # many endpoints reject >1
-  force_first_tool: false                          # let the assistant decide when to search
-  allow_clarify: true                              # clarify-kind turns may ask a question first
+  force_first_tool: true                          # request tool calls until the hop minimum
+  strict_min_hops: true                           # enforce >=3 valid search rounds, including simulated search
+  allow_clarify: false                            # exactly one user turn; no clarification exchange
   gate_query: false                                # inline query gate off
   inline_judge: false                              # inline per-trajectory judge off
   majority_vote_n: 1

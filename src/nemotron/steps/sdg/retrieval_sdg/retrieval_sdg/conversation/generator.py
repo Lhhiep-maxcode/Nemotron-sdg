@@ -48,7 +48,7 @@ from .prompts import (
     ASSISTANT_SYSTEM_PROMPT, KIND_DIRECTIVES, QUERY_GATE_JUDGE_PROMPT, TRAJECTORY_JUDGE_PROMPT,
     USER_AGENT_SYSTEM_PROMPT, USER_CLARIFY_DIRECTIVE, USER_FOLLOWUP_DIRECTIVE, USER_OPENING_DIRECTIVE,
 )
-from .tools import ToolEnvironment, sample_tools
+from .tools import ToolEnvironment, sample_tools, _fn
 from .verifiers import ToolCallVerifier
 
 MODEL_USER, MODEL_ASSISTANT, MODEL_JUDGE, MODEL_AUX = (
@@ -162,20 +162,26 @@ class ConversationSimulatorGenerator(
             return 0, False
 
         hops, asked_clarify, stall = 0, False, 0
+        strict = cfg.strict_min_hops
+        if strict and not any(_fn(t).get("name") in cfg.retrieval_tools
+                              for t in tools):
+            raise ValueError("strict_min_hops requires at least one configured retrieval tool")
         for _ in range(spec.max_steps):
             # don't force a tool on a clarify turn until AFTER the assistant has asked its question
-            force = (cfg.force_first_tool and hops < spec.min_hops
+            force = ((cfg.force_first_tool or strict) and hops < spec.min_hops
                      and not (spec.clarify and cfg.allow_clarify and not asked_clarify))
+            step_tools = [t for t in tools if _fn(t).get("name") in cfg.retrieval_tools] \
+                if strict and hops < spec.min_hops else tools
             resp = call_llm_with_majority_vote(models, MODEL_ASSISTANT, self._view(cfg, messages, memory, env),
-                                               tools, n=cfg.majority_vote_n,
+                                               step_tools, n=cfg.majority_vote_n,
                                                tool_choice="required" if force else "auto")
             tool_calls = _sanitize_tool_calls((resp.get("tool_calls") or [])[: cfg.max_tool_calls_per_turn], tools)
 
             if tool_calls:
                 messages.append(_assistant_msg(resp, tool_calls))
                 env.retrieved_this_hop, env.new_this_hop = False, 0
-                self._execute(env, models, tools, messages, memory, tool_calls, hops, rng, user_query)
-                hops += 1
+                completed_hop = self._execute(env, models, step_tools, messages, memory, tool_calls, hops, rng, user_query)
+                hops += int(completed_hop) if strict else 1
                 # progress stall: a retrieval that returns only already-seen chunks
                 # means the corpus has nothing more for this line — stop searching.
                 if hops >= spec.min_hops and env.retrieved_this_hop and env.new_this_hop == 0:
@@ -195,9 +201,16 @@ class ConversationSimulatorGenerator(
                 asked_clarify = True
                 continue
             if content.strip():                       # a real grounded answer -> done
+                if strict and hops < spec.min_hops:
+                    # Some endpoints ignore tool_choice=required. Do not save an
+                    # early answer; retry within the existing max_steps budget.
+                    continue
                 messages.append(_assistant_msg(resp))
                 return hops, True
             break                                     # empty answer -> try one clean close-out below
+
+        if strict and hops < spec.min_hops:
+            raise RuntimeError(f"Insufficient tool hops: {hops}/{spec.min_hops}; retry this sample on resume")
 
         # close out: one tool-free call for a real answer. If STILL empty, the turn
         # failed — return produced=False (no stale salvage, no empty message appended).
@@ -209,16 +222,19 @@ class ConversationSimulatorGenerator(
         return hops, False
 
     # ── execute tool calls: verify -> retrieve/simulate -> record ────────────
-    def _execute(self, env, models, tools, messages, memory, tool_calls, hop, rng, user_query) -> None:
+    def _execute(self, env, models, tools, messages, memory, tool_calls, hop, rng, user_query) -> bool:
+        completed_hop = False
         for tc in tool_calls:
             ok, err = self._verifier.verify_single(tc, tools)
             if not ok:
                 messages.append({"role": "tool", "content": f"Error: {err}", "tool_call_id": tc.get("id", "")})
                 continue
             content, was_retrieval = env.respond(tc, models, user_query, rng)
+            completed_hop |= tc.get("function", {}).get("name") in env.cfg.retrieval_tools
             messages.append({"role": "tool", "content": content, "tool_call_id": tc.get("id", "")})
             if was_retrieval:
                 self._remember(memory, content, hop)
+        return completed_hop
 
     def _remember(self, memory, content: str, hop: int) -> None:
         try:

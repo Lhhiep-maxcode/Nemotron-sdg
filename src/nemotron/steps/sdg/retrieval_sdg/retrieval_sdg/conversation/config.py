@@ -69,6 +69,7 @@ class ConversationSimulatorConfig(_Base):
     max_correction_attempts: int = 3               # tool-call schema-error retries
     max_tool_calls_per_turn: int = 1               # cap tool calls/turn (many NIM endpoints reject >1)
     force_first_tool: bool = True                  # force tool_choice=required until min_hops
+    strict_min_hops: bool = False                  # opt-in: require valid retrieval-tool rounds before final answer
     allow_clarify: bool = True                     # let clarify-kind turns ask a question first
 
     # ── conversation plan (per-row shape from the query kind) ─────────────────

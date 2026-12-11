@@ -22,7 +22,7 @@ from .progress import log, progress_bar
 
 SAMPLE_ID = "__retrieval_sdg_sample_id"
 EXECUTION_KEYS = {"resume", "artifact_path", "max_parallel_workers", "buffer_size",
-                  "num_process", "concurrency_per_process"}
+                  "num_process", "concurrency_per_process", "num_samples"}
 _sink = None
 _concurrency = 1
 _semaphore = None
@@ -169,6 +169,13 @@ def publish_completed(result):
         _sink(result)
 
 
+def _publish_record(rec, cfg, events):
+    row = export_row(rec, cfg)
+    if cfg.get("engine", {}).get("num_samples") is not None and row is None:
+        raise RuntimeError("Empty conversation in a fixed-size run; sample remains unfinished for resume")
+    events.put(("sample", rec[SAMPLE_ID], row))
+
+
 def _worker(cfg, seed_path, artifact_path, count, concurrency, events, index):
     global _sink, _concurrency, _semaphore
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # parent owns cancellation
@@ -186,7 +193,7 @@ def _worker(cfg, seed_path, artifact_path, count, concurrency, events, index):
             from retrieval_sdg.core.llm import configure_direct_clients
 
             _concurrency, _semaphore = concurrency, None
-            _sink = lambda rec: events.put(("sample", rec[SAMPLE_ID], export_row(rec, cfg)))
+            _sink = lambda rec: _publish_record(rec, cfg, events)
             configure_direct_clients(_build_model_clients(cfg))
             cb = build_config_builder(cfg, Path(seed_path), concurrency=concurrency)
             providers = [dd.ModelProvider(**p) for p in cfg.get("providers", [])]
@@ -227,17 +234,39 @@ def _running_workers(processes):
 
 def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
     eng = cfg.get("engine", {})
+    enabled = bool(cfg.get("progress", True))
     num_process = int(eng.get("num_process", 1))
     concurrency = int(eng.get("concurrency_per_process", eng.get("max_parallel_workers", 4)))
     if num_process < 1 or concurrency < 1 or (limit is not None and limit < 1):
         raise ValueError("num_process, concurrency_per_process, and limit must be positive")
+    requested = eng.get("num_samples")
+    if requested is not None:
+        requested = int(requested)
+        if requested < 1:
+            raise ValueError("engine.num_samples must be positive")
+        limit = min(requested, limit) if limit is not None else requested
+        log(f"[generate] verifying {limit} prepared seeds before generation")
+        with progress_bar(seed_rows(seed_path, limit), total=limit, desc="Verify seed count",
+                          unit="sample", enabled=enabled) as checking:
+            available = sum(1 for _ in checking)
+        if available < limit:
+            raise ValueError(f"Only {available}/{limit} prepared seeds available; prepare more questions "
+                             "before starting generation")
     artifact_path = Path(artifact_path)
-    enabled = bool(cfg.get("progress", True))
     log(f"[generate] checking sample checkpoints; seeds={seed_path}")
     with ExitStack() as stack:
         checkpoint = Checkpoint(artifact_path, raw_path, cfg, seed_path,
                                 str(eng.get("resume", "if_possible")).lower())
         stack.callback(checkpoint.close)
+        if requested is not None:
+            # Empty results from a prior non-fixed run cannot satisfy a requested
+            # count. They have no raw row, so retry their seeds on this run.
+            empty_ids = {row[0] for row in checkpoint.db.execute(
+                "SELECT id FROM samples WHERE payload IS NULL")}
+            if empty_ids:
+                with checkpoint.db:
+                    checkpoint.db.execute("DELETE FROM samples WHERE payload IS NULL")
+                checkpoint.done.difference_update(empty_ids)
         attempt = artifact_path / ("attempt-" + uuid.uuid4().hex)
         attempt.mkdir()
         files = [stack.enter_context((attempt / f"seeds-{i}.jsonl").open("w", encoding="utf-8"))

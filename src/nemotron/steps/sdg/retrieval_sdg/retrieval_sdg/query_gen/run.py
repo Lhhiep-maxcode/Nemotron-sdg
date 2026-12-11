@@ -54,6 +54,7 @@ def run_query_gen(models: Dict[str, Any], *,
                   min_cluster_size: int = 5,
                   kind_weights: Optional[Dict[str, int]] = None,
                   multi_hop_chunks: int = 3, cross_doc: bool = True,
+                  require_multi_hop: bool = False,
                   client=None, top_k: int = 4, validate: bool = True,
                   min_coverage: float = 0.35,
                   seed: int = 7, max_workers: int = 8, dry_run: bool = False,
@@ -63,10 +64,23 @@ def run_query_gen(models: Dict[str, Any], *,
     # ── build a clustered pool of a given size (source-agnostic) ─────────────────
     def _make_cp(rseed: int, psize: int, nclusters: int):
         log(f"[query_gen] preparing pool: source={source}, requested_pool={psize}, clusters={nclusters}")
+
+        def cluster_pool(pool, embed_fn=None, emb=None):
+            # Strict multi-hop needs several records per cluster, including in
+            # small --limit smoke runs where the configured k exceeds pool size.
+            k = min(nclusters, max(1, len(pool) // max(2, multi_hop_chunks))) \
+                if require_multi_hop else nclusters
+            if require_multi_hop and (len(pool) < 2 or (
+                    cross_doc and len({chunk.doc_id for chunk in pool if chunk.doc_id}) < 2)):
+                raise ValueError("Strict multi-hop requires at least two usable "
+                                 "source records from distinct mapped document IDs")
+            return build_pool(pool, embed_fn, emb=emb, algo=cluster_algo, k=k,
+                              min_cluster_size=min_cluster_size)
+
         if source == "lancedb":
             from .lancedb_source import read_lancedb
             pool, emb = read_lancedb(lancedb_cfg or {}, pool_size=psize, seed=rseed)
-            cp = build_pool(pool, emb=emb, algo=cluster_algo, k=nclusters, min_cluster_size=min_cluster_size)
+            cp = cluster_pool(pool, emb=emb)
             return cp, len(pool), "lancedb"
         if coarse_cfg and coarse_cfg.get("enabled"):
             from .coarse import coarse_stratified_sample
@@ -76,13 +90,11 @@ def run_query_gen(models: Dict[str, Any], *,
                 cand, make_embedder(coarse_cfg.get("embedding") or {"backend": "minilm"}, progress=progress),
                 coarse_k=int(coarse_cfg.get("coarse_k", 64)), sample_size=psize, seed=rseed)
             log(f"[query_gen] embedding/clustering {len(pool)} selected source records")
-            return (build_pool(pool, make_embedder(embed_cfg, progress=progress), algo=cluster_algo, k=nclusters,
-                               min_cluster_size=min_cluster_size), len(pool), "coarse")
+            return cluster_pool(pool, make_embedder(embed_cfg, progress=progress)), len(pool), "coarse"
         pool = reservoir_sample(chunks_path, psize, seed=rseed, field_map=field_map,
                                 progress=progress, total=input_total)
         log(f"[query_gen] embedding/clustering {len(pool)} selected source records")
-        return (build_pool(pool, make_embedder(embed_cfg, progress=progress), algo=cluster_algo, k=nclusters,
-                           min_cluster_size=min_cluster_size), len(pool), "jsonl")
+        return cluster_pool(pool, make_embedder(embed_cfg, progress=progress)), len(pool), "jsonl"
 
     # ── the per-unit worker: generate -> validate ───────────────────────────────
     from ..core.caller import make_openai_caller
@@ -136,6 +148,12 @@ def run_query_gen(models: Dict[str, Any], *,
         nclf = len(set(cp.labels))
         units = sample_units(cp, n_cand, kind_weights=kind_weights,
                              multi_hop_chunks=multi_hop_chunks, cross_doc=cross_doc, seed=rseed)
+        if require_multi_hop:
+            original_count = len(units)
+            units = [unit for unit in units if unit.kind == "multi_hop" and len(unit.chunks) >= 2
+                     and (not cross_doc or len({ch.doc_id for ch in unit.chunks if ch.doc_id}) >= 2)]
+            log(f"[query_gen] strict multi-hop: {len(units)}/{original_count} candidates span "
+                f"multiple {'documents' if cross_doc else 'chunks'}")
 
         if dry_run:
             from collections import Counter

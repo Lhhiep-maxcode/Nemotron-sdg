@@ -51,7 +51,8 @@ def test_async_concurrency_and_completion_order(monkeypatch):
     assert len(completed) == len(result) == 6
 
 
-def test_real_dd_cancel_resume_and_multiprocess_concurrency(tmp_path_factory):
+@pytest.mark.parametrize("strict", [False, True])
+def test_real_dd_cancel_resume_and_multiprocess_concurrency(tmp_path_factory, strict):
     # DD's Parquet filenames are long; keep the test root short on Windows.
     tmp_path = tmp_path_factory.mktemp("dd")
     state_lock = threading.Lock()
@@ -84,8 +85,10 @@ def test_real_dd_cancel_resume_and_multiprocess_concurrency(tmp_path_factory):
                         time.sleep(0.3)
                     with state_lock:
                         active -= 1
+                if not has_tool or body.get("tool_choice") == "required":
                     message = {"role": "assistant", "content": "", "tool_calls": [{
-                        "id": "call_search", "type": "function", "function": {
+                        "id": f"call_search_{sum(m['role'] == 'tool' for m in body['messages'])}",
+                        "type": "function", "function": {
                             "name": "search", "arguments": json.dumps({"query": query})}}]}
                 else:
                     message = {"role": "assistant", "content": "Answer from [evidence]."}
@@ -126,6 +129,9 @@ def test_real_dd_cancel_resume_and_multiprocess_concurrency(tmp_path_factory):
                    "force_first_tool": True, "persona_voice": False, "gate_query": False,
                    "inline_judge": False, "buffer_size": 4},
     }
+    if strict:
+        cfg["engine"].update(strict_min_hops=True, min_hops=3, max_steps=5,
+                              allow_clarify=False, num_samples=4)
     from pipeline import exp_paths
     paths = exp_paths(cfg, tmp_path)
     seeds, raw, artifacts = paths["seeds"], paths["raw"], paths["artifacts"] / "generate"
@@ -167,7 +173,8 @@ def test_real_dd_cancel_resume_and_multiprocess_concurrency(tmp_path_factory):
         assert len({next(m["content"] for m in row["messages"] if m["role"] == "user") for row in rows}) == 4
         assert initial_requests["fast-a"] == initial_requests["fast-b"] == 1
         assert peak == 1
-        assert all(row["tools"] == tools and row["hops_taken"] == 1 for row in rows)
+        assert all(row["tools"] == tools and row["hops_taken"] == (3 if strict else 1) for row in rows)
+        assert all(sum(m["role"] == "user" for m in row["messages"]) == 1 for row in rows)
         assert all(any(m["role"] == "tool" for m in row["messages"]) for row in rows)
         assert all("max_parallel_requests" not in request for request in requests)
         assert all("enable_thinking" not in request for request in requests)

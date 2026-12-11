@@ -127,3 +127,25 @@ def test_failed_workers_leave_completed_samples_resumable(setup_run, monkeypatch
     assert rows == [{"messages": ["fast"], "tools": []}, {"messages": ["retry"], "tools": []}]
     progress = capsys.readouterr().err
     assert "Conversations completed" in progress and "2/2" in progress
+
+
+def test_fixed_count_retries_previous_empty_checkpoints(setup_run, monkeypatch):
+    cfg, seeds, raw, directory = setup_run
+    cfg["engine"].update(num_samples=2, num_process=1, concurrency_per_process=1)
+    checkpoint = Checkpoint(directory, raw, cfg, seeds)
+    checkpoint.save(next(seed_rows(seeds))[0], None)
+    checkpoint.close()
+    monkeypatch.setattr(execution, "_worker", _fallible_worker)
+    execution.run_incremental(cfg, seeds, raw, directory)
+    assert len(raw.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_fixed_count_caps_work_to_requested_number(setup_run, monkeypatch):
+    cfg, seeds, raw, directory = setup_run
+    seeds.write_text('{"query":"first"}\n{"query":"second"}\n{"query":"third"}\n', encoding="utf-8")
+    cfg["progress"] = False
+    cfg["engine"].update(num_samples=2, num_process=1, concurrency_per_process=1)
+    monkeypatch.setattr(execution, "_worker", _fallible_worker)
+    execution.run_incremental(cfg, seeds, raw, directory)
+    rows = [json.loads(line) for line in raw.read_text(encoding="utf-8").splitlines()]
+    assert [row["messages"] for row in rows] == [["first"], ["second"]]

@@ -47,7 +47,7 @@ from retrieval_sdg.progress import activity, log, progress_bar  # noqa: E402
 
 # engine-block keys that are I/O, not ConversationSimulatorConfig knobs (popped before splat)
 _ENGINE_IO = {"input", "output", "column_name", "metadata_fields", "resume", "artifact_path",
-              "max_parallel_workers", "buffer_size", "num_process", "concurrency_per_process"}
+              "max_parallel_workers", "buffer_size", "num_process", "concurrency_per_process", "num_samples"}
 
 
 def _resolve(base: Path, p: str) -> Path:
@@ -108,11 +108,19 @@ def run_query_gen(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path
     enabled = bool(cfg.get("progress", True))
     log(f"[query_gen] source={source}, input={chunks_path or qg.get('lancedb')}")
     n_queries = _query_target(qg, base, limit, progress=enabled)
-    if source == "jsonl" and enabled and "_input_count" not in qg:
+    if source == "jsonl" and (enabled or qg.get("require_multi_hop")) and "_input_count" not in qg:
         from retrieval_sdg.query_gen.corpus import count_chunks
-        qg["_input_count"] = count_chunks(chunks_path, field_map=qg.get("field_map"), progress=True)
+        qg["_input_count"] = count_chunks(chunks_path, field_map=qg.get("field_map"), progress=enabled)
     if source == "jsonl" and qg.get("_input_count") == 0:
         raise SystemExit("[query_gen] no usable input records; check text/ID fields in field_map.")
+    requested = cfg.get("engine", {}).get("num_samples")
+    if source == "jsonl" and qg.get("require_multi_hop") and requested is not None:
+        # Strict multi-hop groups consume at least two source records per unit.
+        maximum = (qg["_input_count"] // 2) * int(qg.get("max_rounds", 3))
+        required = min(int(requested), int(limit)) if limit is not None else int(requested)
+        if required > maximum:
+            raise SystemExit(f"[query_gen] source/round capacity is at most {maximum} multi-hop questions, "
+                             f"below {required} requested samples. Increase source data or max_rounds.")
     log(f"[query_gen] target={n_queries}; embedding backend={qg.get('embedding', {}).get('backend', 'minilm')}")
     out_path = exp_paths(cfg, base)["queries"]
     models = _build_model_clients(cfg)
@@ -150,6 +158,7 @@ def run_query_gen(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path
                  kind_weights=qg.get("kind_weights"),
                  multi_hop_chunks=int(qg.get("multi_hop_chunks", 3)),
                  cross_doc=bool(qg.get("cross_doc", True)),
+                 require_multi_hop=bool(qg.get("require_multi_hop", False)),
                  client=client, top_k=int(r.get("top_k", 4)),
                  validate=qg.get("validate", True) and client is not None,
                  min_coverage=float(qg.get("min_coverage", 0.35)),
@@ -194,6 +203,18 @@ def run_query_prep(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Pat
                      model_name=dd_cfg.get("embed_model", ""), query_field=field)
     log(f"[query_prep] deduped -> {len(kept)}")
 
+    sm = qp.get("sample", {})
+    n_target = limit or sm.get("n_target")
+    requested = cfg.get("engine", {}).get("num_samples")
+    if requested is not None:
+        n_target = min(int(requested), int(limit)) if limit is not None else int(requested)
+        if n_target < 1:
+            raise SystemExit("[query_prep] engine.num_samples must be positive.")
+        if len(kept) < n_target:
+            raise SystemExit(f"[query_prep] only {len(kept)}/{n_target} distinct questions available. "
+                             "Increase query_gen.n_queries/max_rounds or provide more usable source data; "
+                             "conversation generation has not started.")
+
     cl = qp.get("clustering", {})
     with activity(f"query_prep: embed/cluster {len(kept)} queries", enabled=enabled):
         labels = cluster_queries(kept, algo=cl.get("algo", "kmeans"), k=cl.get("k"),
@@ -204,8 +225,6 @@ def run_query_prep(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Pat
     n_clusters = len(set(labels))
     log(f"[query_prep] clustered -> {n_clusters} clusters")
 
-    sm = qp.get("sample", {})
-    n_target = limit or sm.get("n_target")
     picked = sample(kept, n_target, seed=sm.get("seed", 7))
     log(f"[query_prep] sampled -> {len(picked)}")
 
@@ -384,6 +403,8 @@ def main() -> None:
         # Auto generation has already bounded queries.jsonl to the input count.
         # Keep all deduplicated queries without scanning the source again.
         target = None if target is None or str(target).strip().lower() == "auto" else int(target)
+        if cfg.get("engine", {}).get("num_samples") is not None:
+            target = int(cfg["engine"]["num_samples"])
         cfg.setdefault("query_prep", {}).setdefault("sample", {})["n_target"] = target
 
     seeds_path = P["seeds"]                              # --stage generate reads seeds from the exp folder
