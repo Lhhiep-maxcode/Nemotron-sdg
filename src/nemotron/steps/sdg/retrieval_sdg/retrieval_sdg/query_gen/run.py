@@ -76,7 +76,8 @@ def run_query_gen(models: Dict[str, Any], *, source: str = "lancedb", lancedb_cf
         "prompts": [QUERY_GEN_SYSTEM, QUERY_GEN_TURN, KIND_DIRECTIVES]})
 
     with ExitStack() as stack:
-        store = QueryStore(None if dry_run else directory, None if dry_run else output_path, query_key)
+        with activity("query_gen: open query checkpoint", enabled=progress):
+            store = QueryStore(None if dry_run else directory, None if dry_run else output_path, query_key)
         stack.callback(store.close)
         if auto_target and store.source_count is not None:
             target = store.source_count
@@ -144,7 +145,8 @@ def run_query_gen(models: Dict[str, Any], *, source: str = "lancedb", lancedb_cf
             k = min(k, max(1, len(chunks) // max(2, multi_hop_chunks)))
         pool_key = signature({"embedding": embedding_signature(embed_cfg), "algo": cluster_algo,
                                "k": k, "min_cluster_size": min_cluster_size})
-        cp = cache.load_pool(pool_key, chunks) if cache else None
+        with activity("query_gen: restore cached vectors and clusters", enabled=progress):
+            cp = cache.load_pool(pool_key, chunks) if cache else None
         if cp is None:
             with activity("query_gen: embed and cluster source pool once", enabled=progress):
                 if source == "lancedb":
@@ -267,7 +269,8 @@ def run_query_gen(models: Dict[str, Any], *, source: str = "lancedb", lancedb_cf
                             break
                 return store.rows(target)
 
-        rows = asyncio.run(synthesize())
+        with activity("query_gen: synthesize and save queries", enabled=progress):
+            rows = asyncio.run(synthesize())
         if len(rows) < target:
             log(f"[query_gen] only {len(rows)}/{target} queries saved; re-run to resume without re-embedding")
         return rows

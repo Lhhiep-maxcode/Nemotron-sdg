@@ -130,7 +130,8 @@ def run_query_gen(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path
               "queries will NOT be answerability-checked.")
 
     cl = qg.get("clustering", {})
-    from retrieval_sdg.query_gen import run_query_gen as _run
+    with activity("query_gen: load query-generation dependencies", enabled=enabled):
+        from retrieval_sdg.query_gen import run_query_gen as _run
     seeds = _run(models,
                  source=source,
                  lancedb_cfg=qg.get("lancedb"),
@@ -352,19 +353,13 @@ def main() -> None:
     args = ap.parse_args()
 
     log(f"[pipeline] config={args.config.resolve()}, stage={args.stage}")
-    from omegaconf import OmegaConf
-    cfg = OmegaConf.to_container(OmegaConf.load(args.config), resolve=True)
+    with activity("pipeline: load configuration", enabled=args.progress is not False):
+        from omegaconf import OmegaConf
+        cfg = OmegaConf.to_container(OmegaConf.load(args.config), resolve=True)
     base = args.config.resolve().parent
     if args.progress is not None:
         cfg["progress"] = args.progress
-    if cfg.get("providers"):
-        import data_designer.config as dd
-        for provider in cfg["providers"]:
-            unsupported = set(provider) - set(dd.ModelProvider.model_fields)
-            if unsupported:
-                ap.error(f"provider {provider.get('name')}: unsupported fields {sorted(unsupported)}; "
-                         "remove them before running")
-            dd.ModelProvider(**provider)  # fail before expensive question preparation
+    enabled = bool(cfg.get("progress", True))
     if args.resume is not None:                         # CLI flag overrides engine.resume
         cfg.setdefault("engine", {})["resume"] = args.resume
     for name in ("num_process", "concurrency_per_process"):
@@ -380,8 +375,19 @@ def main() -> None:
     log(f"[pipeline] output={P['output']}")
     log(f"[pipeline] progress={'on' if cfg.get('progress', True) else 'off'}; "
         f"tools={'HTTP retrieval configured' if cfg.get('retrieval', {}).get('endpoint') else 'LLM simulated'}")
+    if cfg.get("providers"):
+        with activity("pipeline: load Data Designer configuration", enabled=enabled):
+            import data_designer.config as dd
+        with activity("pipeline: validate providers", enabled=enabled):
+            for provider in cfg["providers"]:
+                unsupported = set(provider) - set(dd.ModelProvider.model_fields)
+                if unsupported:
+                    ap.error(f"provider {provider.get('name')}: unsupported fields {sorted(unsupported)}; "
+                             "remove them before running")
+                dd.ModelProvider(**provider)  # fail before expensive question preparation
     if not args.dry_run:
-        P["output"].mkdir(parents=True, exist_ok=True)
+        with activity("pipeline: prepare output directory", enabled=enabled):
+            P["output"].mkdir(parents=True, exist_ok=True)
 
     # A repeated `all` command must not regenerate/reshuffle the prepared seeds
     # before checking completed sample IDs. run_generate validates compatibility.

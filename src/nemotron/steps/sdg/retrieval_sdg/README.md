@@ -176,6 +176,14 @@ first completion and may be inaccurate when conversation lengths vary.
 Stage messages go immediately to stderr, including when output is redirected. Long
 preparation operations show an elapsed-time tqdm status and emit a heartbeat every
 30 seconds while progress is enabled.
+Startup also reports configuration loading, importing Data Designer, provider
+validation, and output-directory creation. If an import or filesystem operation is
+slow, the active step remains visible with elapsed time and 30-second heartbeats.
+Query checkpoint recovery, restoring cached vectors/clusters, and waiting for
+query-generation requests also have heartbeats, including before the first result.
+These messages indicate that the step is still active; record counters advance
+only when their corresponding work completes. Console logs are not automatically
+saved to a file; use the redirection command below to retain them.
 Query-generation exceptions report their type/status instead of being silently dropped;
 the prompts and document text are not logged. The validation message now reflects the
 actual `validate` setting. Opaque clustering operations report elapsed time rather

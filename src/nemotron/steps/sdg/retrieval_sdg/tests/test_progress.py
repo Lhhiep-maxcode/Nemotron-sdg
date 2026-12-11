@@ -1,3 +1,4 @@
+import builtins
 import importlib
 import json
 import sys
@@ -126,3 +127,60 @@ def test_provider_config_fails_before_expensive_preparation(tmp_path, monkeypatc
     assert error.value.code == 2
     output = capsys.readouterr().err
     assert "unsupported fields" in output and "verify_ssl" in output
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_slow_startup_import_reports_heartbeat_before_query_generation(
+        tmp_path, monkeypatch, capsys, enabled):
+    progress = importlib.import_module("retrieval_sdg.progress")
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"exp_root": str(tmp_path / "experiments"),
+                                  "providers": [{"name": "local", "endpoint": "http://local/v1"}],
+                                  "query_gen": {"chunks_path": "unused.jsonl"}}), encoding="utf-8")
+    heartbeat = threading.Event()
+    imports, generated = [], []
+    original_log = progress.log
+    original_import = builtins.__import__
+    original_clock = time.monotonic
+    started = original_clock()
+    # Exercise the real heartbeat thread without waiting thirty seconds.
+    monkeypatch.setattr(progress.time, "monotonic", lambda: (original_clock() - started) * 100)
+
+    def capture_log(message):
+        original_log(message)
+        if "[pipeline: load Data Designer configuration] still running" in message:
+            heartbeat.set()
+
+    class Provider:
+        model_fields = {"name": None, "endpoint": None}
+
+        def __init__(self, **kwargs):
+            pass
+
+    def slow_import(name, *args, **kwargs):
+        if name == "data_designer.config":
+            imports.append(name)
+            output = capsys.readouterr().err
+            assert "[pipeline] output=" in output
+            assert f"[pipeline] progress={'on' if enabled else 'off'}" in output
+            if enabled:
+                assert "[pipeline: load Data Designer configuration] starting" in output
+                assert heartbeat.wait(5), "startup was silent during the blocked import"
+            else:
+                assert "starting" not in output
+            return SimpleNamespace(config=SimpleNamespace(ModelProvider=Provider))
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(progress, "log", capture_log)
+    monkeypatch.setattr(builtins, "__import__", slow_import)
+    monkeypatch.setattr(pipeline, "run_query_gen", lambda *args: generated.append(True))
+    monkeypatch.setattr(sys, "argv", ["pipeline.py", "--config", str(config), "--stage", "query_gen",
+                                      "--progress" if enabled else "--no-progress"])
+    pipeline.main()
+    assert imports == ["data_designer.config"] and generated == [True]
+    assert heartbeat.is_set() is enabled
+    output = capsys.readouterr().err
+    if enabled:
+        assert "[pipeline: load Data Designer configuration] finished" in output
+    else:
+        assert "still running" not in output and "elapsed" not in output
