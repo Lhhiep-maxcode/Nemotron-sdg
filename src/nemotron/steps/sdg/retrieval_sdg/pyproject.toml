@@ -13,6 +13,7 @@ dependencies = [
     "openai",                  # direct tool-calling clients + offline callers
     "pyyaml",
     "omegaconf",                # pipeline YAML loading
+    "tqdm",                    # parent-owned progress and preparation visibility
 ]
 
 [project.optional-dependencies]

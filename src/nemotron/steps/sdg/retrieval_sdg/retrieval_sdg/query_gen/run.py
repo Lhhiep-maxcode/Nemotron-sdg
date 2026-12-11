@@ -24,7 +24,7 @@ corpus is exhausted). LLM generation + validation run concurrently (IO-bound).
 from __future__ import annotations
 
 import math
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .corpus import reservoir_sample
@@ -33,6 +33,7 @@ from .generate import generate_query
 from .sampler import build_pool, sample_units
 from .sizing import plan_sizes
 from .validate import is_answerable
+from ..progress import activity, log as progress_log, progress_bar
 
 
 def run_query_gen(models: Dict[str, Any], *,
@@ -56,10 +57,12 @@ def run_query_gen(models: Dict[str, Any], *,
                   client=None, top_k: int = 4, validate: bool = True,
                   min_coverage: float = 0.35,
                   seed: int = 7, max_workers: int = 8, dry_run: bool = False,
-                  log: Callable[[str], None] = print) -> List[Dict[str, Any]]:
+                  log: Callable[[str], None] = progress_log, progress: bool = False,
+                  input_total: Optional[int] = None) -> List[Dict[str, Any]]:
 
     # ── build a clustered pool of a given size (source-agnostic) ─────────────────
     def _make_cp(rseed: int, psize: int, nclusters: int):
+        log(f"[query_gen] preparing pool: source={source}, requested_pool={psize}, clusters={nclusters}")
         if source == "lancedb":
             from .lancedb_source import read_lancedb
             pool, emb = read_lancedb(lancedb_cfg or {}, pool_size=psize, seed=rseed)
@@ -68,14 +71,17 @@ def run_query_gen(models: Dict[str, Any], *,
         if coarse_cfg and coarse_cfg.get("enabled"):
             from .coarse import coarse_stratified_sample
             cand = reservoir_sample(chunks_path, int(coarse_cfg.get("candidate_size", 10000)),
-                                    seed=rseed, field_map=field_map)
+                                    seed=rseed, field_map=field_map, progress=progress, total=input_total)
             pool = coarse_stratified_sample(
-                cand, make_embedder(coarse_cfg.get("embedding") or {"backend": "minilm"}),
+                cand, make_embedder(coarse_cfg.get("embedding") or {"backend": "minilm"}, progress=progress),
                 coarse_k=int(coarse_cfg.get("coarse_k", 64)), sample_size=psize, seed=rseed)
-            return (build_pool(pool, make_embedder(embed_cfg), algo=cluster_algo, k=nclusters,
+            log(f"[query_gen] embedding/clustering {len(pool)} selected source records")
+            return (build_pool(pool, make_embedder(embed_cfg, progress=progress), algo=cluster_algo, k=nclusters,
                                min_cluster_size=min_cluster_size), len(pool), "coarse")
-        pool = reservoir_sample(chunks_path, psize, seed=rseed, field_map=field_map)
-        return (build_pool(pool, make_embedder(embed_cfg), algo=cluster_algo, k=nclusters,
+        pool = reservoir_sample(chunks_path, psize, seed=rseed, field_map=field_map,
+                                progress=progress, total=input_total)
+        log(f"[query_gen] embedding/clustering {len(pool)} selected source records")
+        return (build_pool(pool, make_embedder(embed_cfg, progress=progress), algo=cluster_algo, k=nclusters,
                            min_cluster_size=min_cluster_size), len(pool), "jsonl")
 
     # ── the per-unit worker: generate -> validate ───────────────────────────────
@@ -96,11 +102,21 @@ def run_query_gen(models: Dict[str, Any], *,
             if validate and not is_answerable(row["query"], unit.chunks, client, top_k=top_k, min_coverage=mc):
                 return None
             return row
-        except Exception:
+        except Exception as exc:
+            # Log the error type without dumping prompts, documents, or credentials.
+            status = getattr(exc, "status_code", None)
+            log(f"[query_gen] candidate failed: {type(exc).__name__} "
+                f"(cluster={unit.cluster_id}, status={status})")
             return None
 
-    log(f"[query_gen] target = {n_queries} validated queries "
-        f"(generate ~{candidate_headroom:g}x to survive validation)")
+    log(f"[query_gen] target={n_queries} questions; validation={'on' if validate else 'off'}; "
+        f"workers={max_workers}")
+    if source == "jsonl" and coarse_cfg and coarse_cfg.get("enabled"):
+        candidate_size = int(coarse_cfg.get("candidate_size", 10000))
+        if n_queries > candidate_size * max_rounds:
+            log(f"[query_gen] target exceeds coarse-pool capacity: at most "
+                f"{candidate_size} candidates/round x {max_rounds} rounds. Increase "
+                "coarse.candidate_size/max_rounds or disable optional coarse sampling.")
 
     kept: List[Dict[str, Any]] = []
     seen: set = set()                                   # dedup queries across rounds
@@ -115,7 +131,8 @@ def run_query_gen(models: Dict[str, Any], *,
                           chunks_per_cluster=chunks_per_cluster, n_clusters=n_clusters,
                           pool_size=pool_size)
         rseed = seed + (rnd - 1) * 1000
-        cp, npool, kind = _make_cp(rseed, plan["pool_size"], plan["n_clusters"])
+        with activity(f"query_gen round {rnd}: load/embed/cluster", enabled=progress):
+            cp, npool, kind = _make_cp(rseed, plan["pool_size"], plan["n_clusters"])
         nclf = len(set(cp.labels))
         units = sample_units(cp, n_cand, kind_weights=kind_weights,
                              multi_hop_chunks=multi_hop_chunks, cross_doc=cross_doc, seed=rseed)
@@ -137,8 +154,19 @@ def run_query_gen(models: Dict[str, Any], *,
 
         log(f"[query_gen] round {rnd}: {kind} pool={npool}, {nclf} clusters, "
             f"generating {len(units)} candidates for {need} more")
-        with ThreadPoolExecutor(max_workers=max_workers) as ex:
-            results = [s for s in ex.map(_one, units) if s]
+        # Consume futures as they finish for progress, then restore original order
+        # before deduplication so concurrency does not change selection semantics.
+        with ThreadPoolExecutor(max_workers=max_workers) as ex, progress_bar(
+                total=len(units), desc=f"Generate questions (round {rnd})", unit="question",
+                enabled=progress) as bar:
+            results_by_index = [None] * len(units)
+            futures = {ex.submit(_one, unit): index for index, unit in enumerate(units)}
+            for future in as_completed(futures):
+                results_by_index[futures.pop(future)] = future.result()
+                bar.update()
+            results = [row for row in results_by_index if row]
+        log(f"[query_gen] round {rnd}: {len(units)} candidates completed; "
+            f"{len(units) - len(results)} failed, empty, or rejected")
         fresh = []
         for s in results:
             key = " ".join(s["query"].lower().split())

@@ -112,7 +112,7 @@ def test_real_dd_cancel_resume_and_multiprocess_concurrency(tmp_path_factory):
                              "required": ["query"]}}}]
     cfg = {
         "exp_root": str(tmp_path), "exp_name": "experiment",
-        "query_gen": {"chunks_path": "must-not-be-read-on-resume.jsonl"},
+        "query_gen": {"chunks_path": "must-not-be-read-on-resume.jsonl", "n_queries": "auto"},
         "tools": tools,
         "providers": [{"name": "local", "endpoint": endpoint + "/v1", "api_key": "LOCAL_TEST_KEY"}],
         "models": [{"alias": alias, "model": "mock", "provider": "local",
@@ -184,7 +184,9 @@ def test_real_dd_cancel_resume_and_multiprocess_concurrency(tmp_path_factory):
             "--concurrency-per-process", "3"], capture_output=True, encoding="utf-8", timeout=30,
             env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         assert cli.returncode == 0, cli.stdout + cli.stderr
-        assert "reusing prepared seeds" in cli.stdout
+        assert "reusing prepared seeds" in cli.stderr
+        assert "4/4" in cli.stderr
+        assert list(artifacts.glob("attempt-*/worker-*/worker.log"))
         assert initial_requests == before
         assert len(raw.read_text(encoding="utf-8").splitlines()) == 4
     finally:

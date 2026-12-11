@@ -31,6 +31,8 @@ import random
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional
 
+from ..progress import progress_bar
+
 # default field names — the NeMo-Retriever extraction chunk schema
 DEFAULT_FIELD_MAP: Dict[str, str] = {
     "text_field": "text",
@@ -89,7 +91,8 @@ def stream_chunks(path: str, field_map: Optional[Dict[str, str]] = None, *,
 
 def reservoir_sample(path: str, n: int, *, seed: int = 7,
                      field_map: Optional[Dict[str, str]] = None,
-                     min_text_chars: int = 1) -> List[Chunk]:
+                     min_text_chars: int = 1, progress: bool = False,
+                     total: Optional[int] = None) -> List[Chunk]:
     """Uniform sample of ``n`` chunks in ONE streaming pass (Algorithm R).
 
     Deterministic given ``seed``; holds at most ``n`` chunks in memory. A uniform
@@ -100,16 +103,26 @@ def reservoir_sample(path: str, n: int, *, seed: int = 7,
         return []
     rng = random.Random(seed)
     pool: List[Chunk] = []
-    for i, ch in enumerate(stream_chunks(path, field_map, min_text_chars=min_text_chars)):
-        if i < n:
-            pool.append(ch)
-        else:
-            j = rng.randint(0, i)
-            if j < n:
-                pool[j] = ch
+    with progress_bar(total=total, desc="Read source JSONL", unit="record", enabled=progress) as bar:
+        for i, ch in enumerate(stream_chunks(path, field_map, min_text_chars=min_text_chars)):
+            if i < n:
+                pool.append(ch)
+            else:
+                j = rng.randint(0, i)
+                if j < n:
+                    pool[j] = ch
+            bar.update()
     return pool
 
 
-def count_chunks(path: str, field_map: Optional[Dict[str, str]] = None) -> int:
+def count_chunks(path: str, field_map: Optional[Dict[str, str]] = None, *, progress: bool = False) -> int:
     """Total usable chunks (one streaming pass). Handy for sizing a run."""
-    return sum(1 for _ in stream_chunks(path, field_map))
+    count = 0
+    with progress_bar(desc="Count source JSONL", unit="record", enabled=progress) as bar:
+        for _ in stream_chunks(path, field_map):
+            count += 1
+            bar.update()
+        if progress:
+            bar.total = count
+            bar.refresh()
+    return count

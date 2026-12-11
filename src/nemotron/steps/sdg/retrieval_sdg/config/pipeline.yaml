@@ -16,8 +16,9 @@
 # All run artifacts land under experiments/<exp_name>/output/ :
 #   query_gen -> queries.jsonl  ->  query_prep -> seeds.jsonl  ->
 #   generate  -> raw.jsonl       ->  evaluate   -> sft.jsonl + summary.json
-exp_name: demo                                    # names the experiment folder (reuse overwrites)
+exp_name: demo                                    # names the experiment folder (reuse resumes generation)
 exp_root: ../experiments
+progress: true                                    # tqdm bars; stage messages are flushed to stderr
 
 # ── query_gen — OPTIONAL: synthesize seed queries from the corpus ──────────────
 # Cluster a bounded sample of chunks in embedding space, generate diverse questions
@@ -27,7 +28,7 @@ query_gen:
   chunks_path: ${oc.env:RETRIEVAL_SDG_CHUNKS_PATH,./data/chunks.jsonl}
   # lancedb: {uri: ./lancedb, table: my-table}
 
-  n_queries: 2000                                 # THE knob — cluster count & pool size derive from it
+  n_queries: auto                                 # auto = usable JSONL input rows; or a positive integer target
   max_workers: 16                                 # concurrency
   validate: false                                 # no answerability gate (quality is judged downstream)
   coarse: {enabled: true}                         # MiniLM coarse pre-clustering for topic diversity

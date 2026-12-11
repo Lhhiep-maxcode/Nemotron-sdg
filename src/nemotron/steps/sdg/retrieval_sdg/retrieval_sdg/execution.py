@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 import json
 import multiprocessing as mp
@@ -14,7 +14,10 @@ from queue import Empty
 import signal
 import sqlite3
 import traceback
+import time
 import uuid
+
+from .progress import log, progress_bar
 
 
 SAMPLE_ID = "__retrieval_sdg_sample_id"
@@ -170,26 +173,33 @@ def _worker(cfg, seed_path, artifact_path, count, concurrency, events, index):
     global _sink, _concurrency, _semaphore
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # parent owns cancellation
     try:
-        import data_designer.config as dd
-        from data_designer.config.run_config import RunConfig, ResumeMode
-        from data_designer.interface import DataDesigner
-        from pipeline import build_config_builder, _build_model_clients
-        from retrieval_sdg.core.llm import configure_direct_clients
+        worker_path = Path(artifact_path)
+        worker_path.mkdir(parents=True, exist_ok=True)
+        log_path = worker_path / "worker.log"
+        events.put(("status", index, f"initializing {count} samples; log={log_path}"))
+        with log_path.open("w", encoding="utf-8", buffering=1) as worker_log, \
+                redirect_stdout(worker_log), redirect_stderr(worker_log):
+            import data_designer.config as dd
+            from data_designer.config.run_config import RunConfig, ResumeMode
+            from data_designer.interface import DataDesigner
+            from pipeline import build_config_builder, _build_model_clients
+            from retrieval_sdg.core.llm import configure_direct_clients
 
-        _concurrency, _semaphore = concurrency, None
-        _sink = lambda rec: events.put(("sample", rec[SAMPLE_ID], export_row(rec, cfg)))
-        configure_direct_clients(_build_model_clients(cfg))
-        cb = build_config_builder(cfg, Path(seed_path), concurrency=concurrency)
-        providers = [dd.ModelProvider(**p) for p in cfg.get("providers", [])]
-        client = DataDesigner(model_providers=providers, artifact_path=Path(artifact_path)) if providers \
-            else DataDesigner(artifact_path=Path(artifact_path))
-        options = {"non_inference_max_parallel_workers": concurrency,
-                   "buffer_size": max(concurrency, int(cfg.get("engine", {}).get("buffer_size") or 100))}
-        for key, value in (("max_in_flight_tasks", concurrency), ("max_concurrent_row_groups", 1)):
-            if key in RunConfig.model_fields:
-                options[key] = value
-        client.set_run_config(RunConfig(**options))
-        client.create(cb, num_records=count, dataset_name="retrieval_sdg", resume=ResumeMode.NEVER)
+            _concurrency, _semaphore = concurrency, None
+            _sink = lambda rec: events.put(("sample", rec[SAMPLE_ID], export_row(rec, cfg)))
+            configure_direct_clients(_build_model_clients(cfg))
+            cb = build_config_builder(cfg, Path(seed_path), concurrency=concurrency)
+            providers = [dd.ModelProvider(**p) for p in cfg.get("providers", [])]
+            client = DataDesigner(model_providers=providers, artifact_path=worker_path) if providers \
+                else DataDesigner(artifact_path=worker_path)
+            options = {"non_inference_max_parallel_workers": concurrency,
+                       "buffer_size": max(concurrency, int(cfg.get("engine", {}).get("buffer_size") or 100))}
+            for key, value in (("max_in_flight_tasks", concurrency), ("max_concurrent_row_groups", 1)):
+                if key in RunConfig.model_fields:
+                    options[key] = value
+            client.set_run_config(RunConfig(**options))
+            events.put(("status", index, "generating conversations"))
+            client.create(cb, num_records=count, dataset_name="retrieval_sdg", resume=ResumeMode.NEVER)
         events.put(("finished", index, None))
     except BaseException:
         events.put(("error", index, traceback.format_exc()))
@@ -222,6 +232,8 @@ def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
     if num_process < 1 or concurrency < 1 or (limit is not None and limit < 1):
         raise ValueError("num_process, concurrency_per_process, and limit must be positive")
     artifact_path = Path(artifact_path)
+    enabled = bool(cfg.get("progress", True))
+    log(f"[generate] checking sample checkpoints; seeds={seed_path}")
     with ExitStack() as stack:
         checkpoint = Checkpoint(artifact_path, raw_path, cfg, seed_path,
                                 str(eng.get("resume", "if_possible")).lower())
@@ -232,20 +244,29 @@ def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
                  for i in range(num_process)]
         counts = [0] * num_process
         selected, pending = set(), set()
-        for sample_id, row in seed_rows(seed_path, limit):
-            selected.add(sample_id)
-            if sample_id in checkpoint.done:
-                continue
-            index = len(pending) % num_process
-            row[SAMPLE_ID] = sample_id
-            files[index].write(json.dumps(row, ensure_ascii=False) + "\n")
-            counts[index] += 1
-            pending.add(sample_id)
+        with progress_bar(desc="Read seed JSONL", unit="sample", enabled=enabled) as loading:
+            for sample_id, row in seed_rows(seed_path, limit):
+                selected.add(sample_id)
+                loading.update()
+                if sample_id in checkpoint.done:
+                    continue
+                index = len(pending) % num_process
+                row[SAMPLE_ID] = sample_id
+                files[index].write(json.dumps(row, ensure_ascii=False) + "\n")
+                counts[index] += 1
+                pending.add(sample_id)
+            if enabled:
+                loading.total = len(selected)
+                loading.refresh()
         for output in files:
             output.close()
-        print(f"[generate] {len(selected) - len(pending)}/{len(selected)} already complete; "
-              f"{len(pending)} pending, processes={num_process}, concurrency/process={concurrency}", flush=True)
+        log(f"[generate] {len(selected) - len(pending)}/{len(selected)} already complete; "
+            f"{len(pending)} pending, processes={num_process}, concurrency/process={concurrency}")
+        bar = stack.enter_context(progress_bar(
+            total=len(selected), initial=len(selected) - len(pending), desc="Conversations completed",
+            unit="sample", enabled=enabled))
         if not pending:
+            log("[generate] all selected samples are already checkpointed")
             return Path(raw_path)
         context = mp.get_context("spawn")
         events = context.Queue(maxsize=max(2, num_process * concurrency * 2))
@@ -253,6 +274,7 @@ def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
             cfg, str(attempt / f"seeds-{i}.jsonl"), str(attempt / f"worker-{i}"),
             count, concurrency, events, i)) for i, count in enumerate(counts) if count}
         errors, finished = [], set()
+        last_update = time.monotonic()
         try:
             with _running_workers(processes.values()):
                 while len(finished) < len(processes):
@@ -263,17 +285,25 @@ def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
                                    if i not in finished and proc.exitcode is not None]
                         if crashed:
                             raise RuntimeError(f"Generation workers exited unexpectedly: {crashed}; rerun to resume")
+                        if enabled and time.monotonic() - last_update >= 5:
+                            bar.set_postfix_str(f"pending={len(pending)}, workers={len(processes) - len(finished)}")
+                            last_update = time.monotonic()
                         continue
                     if kind == "sample":
                         if key not in selected:
                             raise RuntimeError(f"Unexpected sample ID: {key}")
+                        fresh = key in pending
                         checkpoint.save(key, value)
                         pending.discard(key)
-                        print(f"[generate] saved {len(selected) - len(pending)}/{len(selected)}", flush=True)
+                        if fresh:
+                            bar.update()
+                    elif kind == "status":
+                        log(f"[generate] worker {key}: {value}")
                     else:
                         finished.add(key)
                         if kind == "error":
                             errors.append(value)
+                            log(f"[generate] worker {key} failed; saved samples retained")
                 # A terminal event follows all sample events from that worker.
                 for process in processes.values():
                     process.join(timeout=5)
@@ -283,5 +313,5 @@ def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
         missing = pending
         if errors or missing:
             raise RuntimeError(f"{len(missing)} samples unfinished; rerun to resume.\n" + "\n".join(errors))
-        print(f"[generate] completed -> {raw_path}", flush=True)
+        log(f"[generate] completed -> {raw_path}")
         return Path(raw_path)

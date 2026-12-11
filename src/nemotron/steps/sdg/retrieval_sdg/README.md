@@ -141,13 +141,113 @@ Only one generation writer can use an experiment at a time.
 
 `max_parallel_workers` remains a fallback when `concurrency_per_process` is absent.
 `buffer_size` only controls DD batching; it no longer controls when raw rows are saved.
-The console prints saved/total counts. Errors leave saved samples intact and return
-a failure so the next invocation can retry unfinished samples.
+Errors leave saved samples intact and return a failure so the next invocation can
+retry unfinished samples.
+
+### Progress and logs
+
+Progress is enabled by default (`progress: true` at the top level). Run with:
+
+```bash
+python -u pipeline.py --config config/pipeline.yaml --stage all --progress
+```
+
+The input and generation bars deliberately have separate totals:
+
+| Bar | Total / meaning |
+|---|---|
+| Count source JSONL | Counts usable records; the final total becomes known after the scan |
+| Read source JSONL | Number of usable source JSONL records, including records scanned but not sampled |
+| Embed source | Number of source records selected for embedding |
+| Generate questions | Actual candidate questions attempted in the current round; updates in completion order |
+| Conversations completed | Number of prepared seed JSONL records selected for generation (capped by `--limit`) |
+
+The conversation bar starts at the number already checkpointed on resume and advances
+only after a new sample is committed and its raw row flushed. Intentional skips count
+as completed work without a raw row, matching the original filtering. Completed samples
+are not counted twice. ETA reflects completed samples; it is unavailable before the
+first completion and may be inaccurate when conversation lengths vary.
+
+Stage messages go immediately to stderr, including when output is redirected. Long
+preparation operations emit a heartbeat every 30 seconds while progress is enabled.
+Query-generation exceptions report their type/status instead of being silently dropped;
+the prompts and document text are not logged. The validation message now reflects the
+actual `validate` setting. Opaque clustering operations report elapsed time rather
+than an invented item percentage.
+
+The parent owns the conversation bar. Each Data Designer worker writes detailed logs
+to `artifacts/generate/attempt-*/worker-*/worker.log`; the console prints each log path
+and worker status. To capture console output as well on Linux:
+
+```bash
+python -u pipeline.py --config config/pipeline.yaml --stage all --progress > pipeline.log 2>&1
+tail -f pipeline.log
+```
+
+Use `--no-progress` to suppress bars. This does not change sample selection, model
+requests, output schema, or checkpoint compatibility.
+
+### Supplied legal-data configuration
+
+`config/legal.yaml` is a copy of the supplied config with progress enabled and the
+unsupported `verify_ssl` entries removed. The original corpus field mapping
+(`content`, `lawId`), paths, model names, target count, tools, and concurrency remain.
+The supplied URLs use HTTP, so there is no TLS certificate to verify. Unsupported
+provider fields now fail at startup before expensive preparation.
+
+```bash
+python -u pipeline.py --config config/legal.yaml --stage all --progress
+```
+
+Embeddings are used to group source documents for question synthesis and to deduplicate/
+cluster questions. Tool simulation is a later, separate operation. With an empty
+resolved `retrieval.endpoint`, tool responses come from `aux_response_model`; this
+does not skip preparation embeddings. `RETRIEVAL_ENDPOINT` in the environment can
+override that empty default. The coarse embedder defaults to the local MiniLM model;
+`query_prep.dedup.embed_model` configures query preparation only, not the coarse model.
+
+The supplied `n_queries: 100000`, `coarse.enabled: true`, default candidate pool of
+10,000, and default three rounds can attempt at most 30,000 source-seeded questions
+before failures/deduplication. To reach the larger target, explicitly increase
+`coarse.candidate_size` / `max_rounds` or disable the optional coarse sampling stage.
+The code logs this capacity mismatch. The supplied 64 processes x 8 concurrency allow
+512 concurrent conversations; `query_gen.max_workers: 256` applies to question synthesis.
+Neither increases the speed of the earlier serial embedding batches or CPU clustering.
 
 ### Query generation flow
 
 Both source modes converge on the same clustering, generation, optional validation, and
 bounded top-up loop.
+
+`query_gen.n_queries` sets the target number of synthesized seed questions before
+query deduplication and conversation generation. With `source: jsonl`, set it to
+`auto` (or `null`) to derive the target from the number of usable input records:
+
+```yaml
+query_gen:
+  source: jsonl
+  chunks_path: /path/to/input.jsonl
+  n_queries: auto
+  field_map:
+    text_field: content
+    id_field: id
+    doc_id_field: id
+```
+
+Counting streams the input file using the same field mapping and filtering as query
+generation: blank/invalid JSON lines, non-object rows, empty text, and rows without
+a mapped chunk/document ID are skipped. This requires one additional read of the
+file, with constant counting memory. `--limit N` overrides the target. When progress is
+enabled, explicit targets are also preceded by a source count to size the input bar.
+Explicit integer targets keep their original behavior; omitting `n_queries`
+still defaults to 400. Auto counting applies to JSONL sources only.
+
+For example, 10,000 usable input rows means a target of 10,000 seed questions. The
+original sampling and clustering still apply: this does not guarantee one question
+per input row. Failed candidates, exhausted generation rounds, deduplication, and
+skipped conversations can reduce the final number of raw samples. On resume, an
+existing generation checkpoint reuses prepared seeds and does not recount the corpus.
+Use a new `exp_name` to regenerate queries with a changed target or input.
 
 ![Query generation flow from JSONL or LanceDB through topical generation units, optional retrieval validation, bounded top-up rounds, and query preparation.](assets/query-generation-flow.png)
 

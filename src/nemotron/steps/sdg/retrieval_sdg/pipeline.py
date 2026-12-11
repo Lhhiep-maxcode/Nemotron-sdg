@@ -42,6 +42,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from retrieval_sdg.query_prep import cluster_queries, dedup, sample  # noqa: E402
+from retrieval_sdg.progress import activity, log, progress_bar  # noqa: E402
 
 
 # engine-block keys that are I/O, not ConversationSimulatorConfig knobs (popped before splat)
@@ -77,6 +78,25 @@ def _build_model_clients(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ── Stage 0: query_gen (optional; corpus -> synthesized seed queries) ─────────
+def _query_target(qg: Dict[str, Any], base: Path, limit: Optional[int], *, progress: bool = False) -> int:
+    value = limit if limit is not None else qg.get("n_queries", 400)
+    if value is None or str(value).strip().lower() == "auto":
+        if qg.get("source", "lancedb") != "jsonl" or not qg.get("chunks_path"):
+            raise SystemExit("[query_gen] n_queries: auto requires source: jsonl and chunks_path.")
+        from retrieval_sdg.query_gen.corpus import count_chunks
+        source = _resolve(base, qg["chunks_path"])
+        value = count_chunks(str(source), field_map=qg.get("field_map"), progress=progress)
+        qg["_input_count"] = value
+        log(f"[query_gen] auto target: {value} usable input records from {source}")
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        raise SystemExit("[query_gen] n_queries must be a positive integer or auto.") from None
+    if count < 1:
+        raise SystemExit("[query_gen] query target is zero or negative; check the input and field_map.")
+    return count
+
+
 def run_query_gen(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path:
     qg = cfg.get("query_gen", {})
     source = qg.get("source", "lancedb")
@@ -85,6 +105,15 @@ def run_query_gen(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path
     if source == "lancedb" and not qg.get("lancedb", {}).get("uri"):
         raise SystemExit("[query_gen] source: lancedb needs query_gen.lancedb.uri + table.")
     chunks_path = str(_resolve(base, qg["chunks_path"])) if qg.get("chunks_path") else ""
+    enabled = bool(cfg.get("progress", True))
+    log(f"[query_gen] source={source}, input={chunks_path or qg.get('lancedb')}")
+    n_queries = _query_target(qg, base, limit, progress=enabled)
+    if source == "jsonl" and enabled and "_input_count" not in qg:
+        from retrieval_sdg.query_gen.corpus import count_chunks
+        qg["_input_count"] = count_chunks(chunks_path, field_map=qg.get("field_map"), progress=True)
+    if source == "jsonl" and qg.get("_input_count") == 0:
+        raise SystemExit("[query_gen] no usable input records; check text/ID fields in field_map.")
+    log(f"[query_gen] target={n_queries}; embedding backend={qg.get('embedding', {}).get('backend', 'minilm')}")
     out_path = exp_paths(cfg, base)["queries"]
     models = _build_model_clients(cfg)
 
@@ -97,7 +126,7 @@ def run_query_gen(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path
                                      headers=r.get("headers") or None,
                                      max_retries=r.get("max_retries", 2))
     elif qg.get("validate", True):
-        print("[query_gen] WARNING: validate requested but no retrieval.endpoint — "
+        log("[query_gen] WARNING: validate requested but no retrieval.endpoint — "
               "queries will NOT be answerability-checked.")
 
     cl = qg.get("clustering", {})
@@ -109,7 +138,7 @@ def run_query_gen(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path
                  coarse_cfg=qg.get("coarse"),
                  model_alias=qg.get("model_alias", "user_model"),
                  field_map=qg.get("field_map"),
-                 n_queries=int(limit or qg.get("n_queries", 400)),
+                 n_queries=n_queries,
                  queries_per_cluster=int(qg.get("queries_per_cluster", 4)),
                  chunks_per_cluster=qg.get("chunks_per_cluster"),
                  pool_size=qg.get("pool_size"),          # None => derived from n_queries
@@ -125,7 +154,8 @@ def run_query_gen(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path
                  validate=qg.get("validate", True) and client is not None,
                  min_coverage=float(qg.get("min_coverage", 0.35)),
                  seed=int(qg.get("seed", 7)), max_workers=int(qg.get("max_workers", 8)),
-                 dry_run=bool(qg.get("_dry_run", False)))
+                 dry_run=bool(qg.get("_dry_run", False)), progress=enabled,
+                 input_total=qg.get("_input_count"))
     if qg.get("_dry_run"):
         return out_path                                    # diagnostics only; nothing written
     if not seeds:                                          # never clobber input_path with an empty file
@@ -136,13 +166,14 @@ def run_query_gen(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path
     with out_path.open("w", encoding="utf-8") as f:
         for s in seeds:
             f.write(json.dumps(s, ensure_ascii=False) + "\n")
-    print(f"[query_gen] wrote {len(seeds)} queries -> {out_path}")
+    log(f"[query_gen] wrote {len(seeds)} queries -> {out_path}")
     return out_path
 
 
 # ── Stage A: query_prep ───────────────────────────────────────────────────────
 def run_query_prep(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path:
     qp = cfg.get("query_prep", {})
+    enabled = bool(cfg.get("progress", True))
     field = qp.get("query_field", "query")
     p = exp_paths(cfg, base)
     inp, seeds_path = p["queries"], p["seeds"]           # reads query_gen's queries; missing => error
@@ -150,28 +181,33 @@ def run_query_prep(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Pat
         raise SystemExit(f"[query_prep] queries not found: {inp}\n"
                          "  run --stage query_gen first (or drop your queries there).")
 
-    rows = [json.loads(l) for l in inp.open(encoding="utf-8") if l.strip()]
+    log(f"[query_prep] loading questions from {inp}")
+    with inp.open(encoding="utf-8") as source:
+        rows = [json.loads(line) for line in progress_bar(
+            source, desc="Load query JSONL", unit="line", enabled=enabled) if line.strip()]
     rows = [r if isinstance(r, dict) else {field: r} for r in rows]
-    print(f"[query_prep] loaded {len(rows)} queries from {inp}")
+    log(f"[query_prep] loaded {len(rows)} queries from {inp}")
 
     dd_cfg = qp.get("dedup", {})
-    kept = dedup(rows, threshold=dd_cfg.get("threshold", 0.92),
-                 model_name=dd_cfg.get("embed_model", ""), query_field=field)
-    print(f"[query_prep] deduped -> {len(kept)}")
+    with activity(f"query_prep: deduplicate {len(rows)} queries", enabled=enabled):
+        kept = dedup(rows, threshold=dd_cfg.get("threshold", 0.92),
+                     model_name=dd_cfg.get("embed_model", ""), query_field=field)
+    log(f"[query_prep] deduped -> {len(kept)}")
 
     cl = qp.get("clustering", {})
-    labels = cluster_queries(kept, algo=cl.get("algo", "kmeans"), k=cl.get("k"),
-                             min_cluster_size=cl.get("min_cluster_size", 5),
-                             model_name=dd_cfg.get("embed_model", ""), query_field=field)
+    with activity(f"query_prep: embed/cluster {len(kept)} queries", enabled=enabled):
+        labels = cluster_queries(kept, algo=cl.get("algo", "kmeans"), k=cl.get("k"),
+                                 min_cluster_size=cl.get("min_cluster_size", 5),
+                                 model_name=dd_cfg.get("embed_model", ""), query_field=field)
     for r, lab in zip(kept, labels):
         r["cluster_id"] = f"c{lab:03d}"
     n_clusters = len(set(labels))
-    print(f"[query_prep] clustered -> {n_clusters} clusters")
+    log(f"[query_prep] clustered -> {n_clusters} clusters")
 
     sm = qp.get("sample", {})
     n_target = limit or sm.get("n_target")
     picked = sample(kept, n_target, seed=sm.get("seed", 7))
-    print(f"[query_prep] sampled -> {len(picked)}")
+    log(f"[query_prep] sampled -> {len(picked)}")
 
     # Build seed rows. When persona.hf_dataset / local_path is set, attach one
     # persona per seed here (generator reads the "persona" column). Otherwise the
@@ -187,13 +223,14 @@ def run_query_prep(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Pat
     if pcfg.get("enabled", True):
         from retrieval_sdg.core.persona_loader import attach_personas_to_seeds, persona_source_is_external
         if persona_source_is_external(pcfg):
-            seeds = attach_personas_to_seeds(seeds, pcfg, base=base)
+            with activity("query_prep: load/attach personas", enabled=enabled):
+                seeds = attach_personas_to_seeds(seeds, pcfg, base=base)
 
     seeds_path.parent.mkdir(parents=True, exist_ok=True)
     with seeds_path.open("w", encoding="utf-8") as f:
         for row in seeds:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    print(f"[query_prep] wrote {len(seeds)} seeds -> {seeds_path}")
+    log(f"[query_prep] wrote {len(seeds)} seeds -> {seeds_path}")
     return seeds_path
 
 
@@ -229,7 +266,7 @@ def build_config_builder(cfg: Dict[str, Any], seed_path: Path, concurrency: Opti
                 locale=pcfg.get("locale", "en_IN"),
                 with_synthetic_personas=bool(pcfg.get("with_synthetic_personas", True)))))
     elif persona_source_is_external(pcfg):
-        print("[generate] using personas from seeds (hf_dataset/local_path); DD Person sampler off")
+        log("[generate] using personas from seeds (hf_dataset/local_path); DD Person sampler off")
     r = cfg.get("retrieval", {})
     eng = cfg.get("engine", {})
     knobs: Dict[str, Any] = {k: v for k, v in eng.items() if k not in _ENGINE_IO}   # I/O keys aren't config knobs
@@ -249,8 +286,8 @@ def run_generate(cfg: Dict[str, Any], base: Path, seed_path: Path, limit: Option
 
     paths = exp_paths(cfg, base)
     out = run_incremental(cfg, seed_path, paths["raw"], paths["artifacts"] / "generate", limit)
-    print("  next — judge & filter into the final SFT set:")
-    print("    python evaluate.py --config config/pipeline.yaml --judge")
+    log("  next — judge & filter into the final SFT set:")
+    log("    python evaluate.py --config config/pipeline.yaml --judge")
     return out
 
 
@@ -283,11 +320,24 @@ def main() -> None:
     ap.add_argument("--num-process", type=int, default=None, help="number of generation processes")
     ap.add_argument("--concurrency-per-process", type=int, default=None,
                     help="maximum simultaneous seed conversations in each process")
+    ap.add_argument("--progress", action=argparse.BooleanOptionalAction, default=None,
+                    help="show tqdm progress (default: enabled; --no-progress disables bars)")
     args = ap.parse_args()
 
+    log(f"[pipeline] config={args.config.resolve()}, stage={args.stage}")
     from omegaconf import OmegaConf
     cfg = OmegaConf.to_container(OmegaConf.load(args.config), resolve=True)
     base = args.config.resolve().parent
+    if args.progress is not None:
+        cfg["progress"] = args.progress
+    if cfg.get("providers"):
+        import data_designer.config as dd
+        for provider in cfg["providers"]:
+            unsupported = set(provider) - set(dd.ModelProvider.model_fields)
+            if unsupported:
+                ap.error(f"provider {provider.get('name')}: unsupported fields {sorted(unsupported)}; "
+                         "remove them before running")
+            dd.ModelProvider(**provider)  # fail before expensive question preparation
     if args.resume is not None:                         # CLI flag overrides engine.resume
         cfg.setdefault("engine", {})["resume"] = args.resume
     for name in ("num_process", "concurrency_per_process"):
@@ -300,6 +350,9 @@ def main() -> None:
         ap.error("--limit must be positive")
 
     P = exp_paths(cfg, base)
+    log(f"[pipeline] output={P['output']}")
+    log(f"[pipeline] progress={'on' if cfg.get('progress', True) else 'off'}; "
+        f"tools={'HTTP retrieval configured' if cfg.get('retrieval', {}).get('endpoint') else 'LLM simulated'}")
     if not args.dry_run:
         P["output"].mkdir(parents=True, exist_ok=True)
 
@@ -307,7 +360,7 @@ def main() -> None:
     # before checking completed sample IDs. run_generate validates compatibility.
     checkpoint = P["artifacts"] / "generate" / "samples.sqlite3"
     if args.stage == "all" and not args.dry_run and checkpoint.exists():
-        print("[pipeline] generation checkpoint found; reusing prepared seeds")
+        log("[pipeline] generation checkpoint found; reusing prepared seeds")
         run_generate(cfg, base, P["seeds"], args.limit)
         return
     if args.stage in ("query_gen", "query_prep") and checkpoint.exists() and not args.dry_run:
@@ -327,7 +380,11 @@ def main() -> None:
     # `n_queries` is the single count knob: when query_gen feeds query_prep, it is
     # authoritative — query_prep dedups but must not silently re-cap below it.
     if _has_source:
-        cfg.setdefault("query_prep", {}).setdefault("sample", {})["n_target"] = int(_qg.get("n_queries", 400))
+        target = _qg.get("n_queries", 400)
+        # Auto generation has already bounded queries.jsonl to the input count.
+        # Keep all deduplicated queries without scanning the source again.
+        target = None if target is None or str(target).strip().lower() == "auto" else int(target)
+        cfg.setdefault("query_prep", {}).setdefault("sample", {})["n_target"] = target
 
     seeds_path = P["seeds"]                              # --stage generate reads seeds from the exp folder
     if args.stage in ("query_prep", "all"):
@@ -342,5 +399,5 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\n[pipeline] cancelled; saved samples retained. Re-run with --resume if_possible.", flush=True)
+        log("\n[pipeline] cancelled; saved samples retained. Re-run with --resume if_possible.")
         raise SystemExit(130)

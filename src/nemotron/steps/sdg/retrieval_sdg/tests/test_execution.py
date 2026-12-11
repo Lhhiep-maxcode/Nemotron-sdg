@@ -111,7 +111,7 @@ def _fallible_worker(cfg, seed_path, artifact_path, count, concurrency, events, 
 
 
 @pytest.mark.parametrize("failure", ["error", "crash"])
-def test_failed_workers_leave_completed_samples_resumable(setup_run, monkeypatch, failure):
+def test_failed_workers_leave_completed_samples_resumable(setup_run, monkeypatch, failure, capsys):
     cfg, seeds, raw, directory = setup_run
     seeds.write_text('{"query":"fast"}\n{"query":"retry"}\n', encoding="utf-8")
     cfg.update(failure=failure)
@@ -120,7 +120,10 @@ def test_failed_workers_leave_completed_samples_resumable(setup_run, monkeypatch
     with pytest.raises(RuntimeError, match="resume"):
         execution.run_incremental(cfg, seeds, raw, directory)
     assert len(raw.read_text(encoding="utf-8").splitlines()) == 1
+    assert "1/2" in capsys.readouterr().err
     cfg.pop("failure")
     execution.run_incremental(cfg, seeds, raw, directory)
     rows = [json.loads(line) for line in raw.read_text(encoding="utf-8").splitlines()]
     assert rows == [{"messages": ["fast"], "tools": []}, {"messages": ["retry"], "tools": []}]
+    progress = capsys.readouterr().err
+    assert "Conversations completed" in progress and "2/2" in progress

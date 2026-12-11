@@ -32,6 +32,8 @@ from __future__ import annotations
 import os
 from typing import Any, Callable, List, Optional
 
+from ..progress import log, progress_bar
+
 
 def _l2_normalize(mat):
     import numpy as np
@@ -41,13 +43,14 @@ def _l2_normalize(mat):
     return (a / norms).astype("float32")
 
 
-def minilm_embedder(model_name: str = "") -> Callable[[List[str]], Any]:
+def minilm_embedder(model_name: str = "", *, progress: bool = False) -> Callable[[List[str]], Any]:
     from ..query_prep.embed import embed_texts  # MiniLM, already L2-normalized
-    return lambda texts: embed_texts(texts, model_name)
+    return lambda texts: embed_texts(texts, model_name, progress=progress)
 
 
 def nim_embedder(model: str, endpoint: str, api_key_env: str = "", *, input_type: str = "passage",
-                 batch_size: int = 64, timeout: int = 120) -> Callable[[List[str]], Any]:
+                 batch_size: int = 64, timeout: int = 120,
+                 progress: bool = False) -> Callable[[List[str]], Any]:
     """OpenAI-style /v1/embeddings client (NVIDIA embedding NIM). ``endpoint`` is the base
     (…/v1). ``input_type`` is the NIM passage/query hint used by the retriever's ingester."""
     import numpy as np
@@ -61,15 +64,17 @@ def nim_embedder(model: str, endpoint: str, api_key_env: str = "", *, input_type
 
     def embed(texts: List[str]):
         vecs: List[List[float]] = []
-        for i in range(0, len(texts), batch_size):
-            batch = [t or " " for t in texts[i:i + batch_size]]
-            payload: dict = {"model": model, "input": batch}
-            if input_type:
-                payload["input_type"] = input_type
-            resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
-            resp.raise_for_status()
-            data = sorted(resp.json()["data"], key=lambda d: d.get("index", 0))
-            vecs.extend(d["embedding"] for d in data)
+        with progress_bar(total=len(texts), desc="Embed source (NIM)", unit="record", enabled=progress) as bar:
+            for i in range(0, len(texts), batch_size):
+                batch = [t or " " for t in texts[i:i + batch_size]]
+                payload: dict = {"model": model, "input": batch}
+                if input_type:
+                    payload["input_type"] = input_type
+                resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+                resp.raise_for_status()
+                data = sorted(resp.json()["data"], key=lambda d: d.get("index", 0))
+                vecs.extend(d["embedding"] for d in data)
+                bar.update(len(batch))
         return _l2_normalize(np.asarray(vecs, dtype="float32"))
 
     return embed
@@ -77,7 +82,7 @@ def nim_embedder(model: str, endpoint: str, api_key_env: str = "", *, input_type
 
 def cohere_embedder(endpoint: str, *, input_type: str = "document", api_key_env: str = "",
                     batch_size: int = 64, timeout: int = 120,
-                    retries: int = 3) -> Callable[[List[str]], Any]:
+                    retries: int = 3, progress: bool = False) -> Callable[[List[str]], Any]:
     """Hosted Cohere-style /v2/embed endpoint (e.g. Nemotron-3-Embed on Lepton/vLLM).
 
     Request  {"texts": [...], "input_type": "document"|"query"}
@@ -95,25 +100,29 @@ def cohere_embedder(endpoint: str, *, input_type: str = "document", api_key_env:
 
     def embed(texts: List[str]):
         vecs: List[List[float]] = []
-        for i in range(0, len(texts), batch_size):
-            batch = [t or " " for t in texts[i:i + batch_size]]
-            for attempt in range(retries):
-                try:
-                    resp = requests.post(endpoint, json={"texts": batch, "input_type": input_type},
-                                         headers=headers, timeout=timeout)
-                    resp.raise_for_status()
-                    vecs.extend(resp.json()["embeddings"]["float"])
-                    break
-                except requests.RequestException:
-                    if attempt == retries - 1:
-                        raise
-                    time.sleep(2 * (attempt + 1))
+        with progress_bar(total=len(texts), desc="Embed source (Cohere)", unit="record", enabled=progress) as bar:
+            for i in range(0, len(texts), batch_size):
+                batch = [t or " " for t in texts[i:i + batch_size]]
+                for attempt in range(retries):
+                    try:
+                        resp = requests.post(endpoint, json={"texts": batch, "input_type": input_type},
+                                             headers=headers, timeout=timeout)
+                        resp.raise_for_status()
+                        vecs.extend(resp.json()["embeddings"]["float"])
+                        break
+                    except requests.RequestException as exc:
+                        log(f"[embedding] batch {i // batch_size + 1}: {type(exc).__name__}, "
+                            f"attempt {attempt + 1}/{retries}")
+                        if attempt == retries - 1:
+                            raise
+                        time.sleep(2 * (attempt + 1))
+                bar.update(len(batch))
         return _l2_normalize(np.asarray(vecs, dtype="float32"))
 
     return embed
 
 
-def make_embedder(cfg: Optional[dict] = None) -> Callable[[List[str]], Any]:
+def make_embedder(cfg: Optional[dict] = None, *, progress: bool = False) -> Callable[[List[str]], Any]:
     """Resolve an embedder from a config dict (only used for source: jsonl).
 
     cfg keys: backend ("cohere"|"nim"|"minilm"), endpoint, model, api_key_env,
@@ -124,9 +133,9 @@ def make_embedder(cfg: Optional[dict] = None) -> Callable[[List[str]], Any]:
     if backend in ("cohere", "v2embed"):
         return cohere_embedder(cfg["endpoint"], input_type=cfg.get("input_type", "document"),
                                api_key_env=cfg.get("api_key_env", ""),
-                               batch_size=int(cfg.get("batch_size", 64)))
+                               batch_size=int(cfg.get("batch_size", 64)), progress=progress)
     if backend == "nim":
         return nim_embedder(cfg.get("model", ""), cfg["endpoint"], cfg.get("api_key_env", ""),
                             input_type=cfg.get("input_type", "passage"),
-                            batch_size=int(cfg.get("batch_size", 64)))
-    return minilm_embedder(cfg.get("model", ""))
+                            batch_size=int(cfg.get("batch_size", 64)), progress=progress)
+    return minilm_embedder(cfg.get("model", ""), progress=progress)
