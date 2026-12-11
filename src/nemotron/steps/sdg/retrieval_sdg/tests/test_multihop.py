@@ -198,6 +198,9 @@ def test_legal_config_targets_100k_single_turn_multihop_with_question_reserve(tm
     assert not query_gen["coarse"]["enabled"]
     assert query_gen["kind_weights"] == {"multi_hop": 1}
     assert query_gen["require_multi_hop"]
+    assert query_gen["embedding"]["concurrency"] == 8
+    assert not cfg["query_prep"]["embedding_enabled"]
+    assert "embed_model" not in cfg["query_prep"].get("dedup", {})
     seed_path = tmp_path / "seeds.jsonl"
     seed_path.write_text('{"query":"Question","tools":"[]"}\n', encoding="utf-8")
     pipeline.build_config_builder(cfg, seed_path, concurrency=8)

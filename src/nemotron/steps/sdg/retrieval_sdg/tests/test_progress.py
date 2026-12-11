@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+import httpx
 
 import pipeline
 from retrieval_sdg.query_gen.corpus import Chunk, count_chunks, reservoir_sample
@@ -29,14 +30,17 @@ def test_source_progress_total_uses_usable_jsonl_rows(tmp_path, capsys):
 def test_embedding_progress_counts_records_in_each_batch(monkeypatch, capsys, backend):
     calls = []
 
-    def post(url, *, json, headers, timeout):
-        calls.append((url, json))
-        size = len(json["texts"] if backend == "cohere" else json["input"])
+    def post(request):
+        payload = json.loads(request.content)
+        calls.append((str(request.url), payload))
+        size = len(payload["texts"] if backend == "cohere" else payload["input"])
         body = {"embeddings": {"float": [[1.0, 0.0]] * size}} if backend == "cohere" else {
             "data": [{"index": i, "embedding": [1.0, 0.0]} for i in reversed(range(size))]}
-        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
+        return httpx.Response(200, json=body)
 
-    monkeypatch.setattr("requests.post", post)
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(post), **kwargs))
     embed = cohere_embedder("http://local/v2/embed", batch_size=2, progress=True) if backend == "cohere" else \
         nim_embedder("model", "http://local/v1", batch_size=2, progress=True)
     result = embed(["one", "two", "three"])

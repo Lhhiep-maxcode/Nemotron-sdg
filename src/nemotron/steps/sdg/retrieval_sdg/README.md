@@ -160,6 +160,8 @@ The input and generation bars deliberately have separate totals:
 | Read source JSONL | Number of usable source JSONL records, including records scanned but not sampled |
 | Embed source | Number of source records selected for embedding |
 | Generate questions | Actual candidate questions attempted in the current round; updates in completion order |
+| Load/prepare questions | Input question JSONL records; question embedding can be disabled |
+| Format/save seed JSONL | Number of selected seeds being formatted/written |
 | Conversations completed | Number of prepared seed JSONL records selected for generation (capped by `--limit`) |
 
 The conversation bar starts at the number already checkpointed on resume and advances
@@ -169,7 +171,8 @@ are not counted twice. ETA reflects completed samples; it is unavailable before 
 first completion and may be inaccurate when conversation lengths vary.
 
 Stage messages go immediately to stderr, including when output is redirected. Long
-preparation operations emit a heartbeat every 30 seconds while progress is enabled.
+preparation operations show an elapsed-time tqdm status and emit a heartbeat every
+30 seconds while progress is enabled.
 Query-generation exceptions report their type/status instead of being silently dropped;
 the prompts and document text are not logged. The validation message now reflects the
 actual `validate` setting. Opaque clustering operations report elapsed time rather
@@ -191,7 +194,7 @@ requests, output schema, or checkpoint compatibility.
 
 `config/legal.yaml` targets 100,000 saved conversations with one user question and
 at least three valid `search` rounds before the final answer. The supplied corpus
-mapping (`content`, `lawId`), paths, model names, tools, and concurrency remain.
+mapping (`content`, `lawId`), paths, model names, tools, and conversation concurrency remain.
 The new experiment name is `legal_sdg_1turn_multihop_100k` so old seeds/checkpoints
 are not reused for this changed generation behavior.
 
@@ -211,8 +214,15 @@ query_gen:
   multi_hop_chunks: 3
   cross_doc: true
   clustering: {algo: kmeans, k: 512}
+  embedding:
+    backend: cohere
+    # keep the configured endpoint and api_key_env
+    concurrency: 8
+    batch_size: 64
+    timeout: 120
+    retries: 3
 query_prep:
-  dedup: {threshold: 1.0}  # exact dedup; semantic near-duplicate removal is off
+  embedding_enabled: false
   sample: {n_target: 100000}
 engine:
   num_samples: 100000
@@ -226,16 +236,19 @@ engine:
 ```
 
 Question synthesis targets 120,000 questions to provide a reserve before selecting
-100,000 distinct seeds. Coarse sampling is off, removing its default 10,000-record
+100,000 seeds. Coarse sampling is off, removing its default 10,000-record
 cap; the main embedding/clustering remains. Strict multi-hop question generation
 rejects factual/singleton fallbacks and requires at least two mapped document IDs.
 The cluster count is capped for small smoke batches so groups can still contain
-multiple documents. Top-up is bounded to ten rounds. Exact deduplication uses the
-existing `threshold: 1.0` behavior to avoid the quadratic semantic-dedup pass at this
-scale; semantically similar but differently worded questions can remain. Query
-clustering still uses the local MiniLM model configured in `query_prep`.
+multiple documents. Top-up is bounded to ten rounds. `query_prep.embedding_enabled:
+false` assumes generated questions are unique and skips query deduplication,
+embedding, and re-clustering entirely. No question `embed_model` is needed in this
+mode; source cluster IDs are retained (missing IDs use one default group). Blank
+questions are still skipped. Cheap exact duplicate checks during query synthesis
+remain, as before. Other configs default to `embedding_enabled: true` and keep the
+original query embedding/dedup/clustering path.
 
-`engine.num_samples` caps selected seeds and requires that many distinct prepared
+`engine.num_samples` caps selected seeds and requires that many usable prepared
 questions before expensive conversation generation. A successful full run in this
 fresh experiment saves 100,000 non-empty raw conversations. If source/round capacity
 or preparation is insufficient, the run reports the shortfall instead of claiming
@@ -264,6 +277,40 @@ selected conversation records and restores completed counts on resume. `--limit 
 temporarily caps the count for a smoke test; use a different `exp_name` for a full
 run if that smoke test prepared fewer seeds. Keep the same experiment name for
 ordinary cancel/resume.
+
+### Concurrent context embedding
+
+`query_gen.embedding.concurrency` controls simultaneous HTTP embedding requests for
+both Cohere-compatible and NIM endpoints. `batch_size` is the number of context
+records in each request. The legal config uses eight requests and 64 records per
+request, so at most eight batches / 512 context records are in flight. These settings
+are independent of `query_gen.max_workers` (question LLM calls) and
+`engine.num_process * concurrency_per_process` (conversation generation).
+
+Embedding requests use one async HTTP client with bounded workers and a connection
+pool. The tqdm bar counts successfully embedded records as requests finish. Vectors
+are written back to their original input offsets, preserving document/vector alignment
+when batches finish out of order. The implementation keeps one output matrix and
+only a bounded number of batches in flight; it does not queue the whole corpus as
+HTTP tasks. A malformed or failed batch stops the stage and cancels outstanding
+requests rather than returning a partially filled matrix. `timeout` applies to HTTP
+operations; `retries` is the maximum number of attempts per batch, including the first.
+Retries do not increment progress twice.
+
+Adjust `concurrency` and `batch_size` in `config/legal.yaml` to match your embedding
+server's throughput. Increasing concurrency does not guarantee a linear speedup. The
+source/context embedding and clustering remain because they construct the multi-hop
+document groups; with coarse disabled and question embedding disabled, the legal
+config does not load a local MiniLM model. Local `backend: minilm` remains available
+for other configs and does not use HTTP concurrency.
+
+Run the same command with `--progress`. Loading, counting, source embedding, question
+generation, no-model question preparation, seed formatting/writing, and conversation
+generation all have tqdm output. Library operations without record-level progress
+(clustering, group selection, persona loading) show elapsed time instead of a fake
+percentage. Existing generation checkpoints still resume without rerunning preparation;
+use a new experiment name only when you want to regenerate seeds using the new
+preparation settings.
 
 ### Query generation flow
 
@@ -310,7 +357,7 @@ Update `config/pipeline.yaml` before generation:
 |---|---|
 | Top level | `exp_name`, `exp_root` (all outputs go to `experiments/<exp_name>/output/`) |
 | `query_gen` | optional corpus-grounded seed synthesis: source, chunks/lancedb, `n_queries`, embedding |
-| `query_prep` | dedup threshold, embedding model, clustering, target sample size |
+| `query_prep` | `embedding_enabled`, optional dedup/embedding/clustering, target sample size |
 | `persona` | enable; `hf_dataset` (HF repo id/URL) or `local_path` to load personas into seeds; else DD Person sampler (`locale`) |
 | `providers` | provider name, endpoint, `api_key_env` (the env-var **name**, not the key) |
 | `models` | four required aliases and inference parameters |

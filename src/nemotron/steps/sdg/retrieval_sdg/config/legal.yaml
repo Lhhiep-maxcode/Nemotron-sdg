@@ -46,6 +46,10 @@ query_gen:
     backend: cohere                               # cohere (/v2/embed) | nim (/v1/embeddings) | minilm (local)
     endpoint: ${oc.env:EMBEDDING_ENDPOINT,http://172.29.131.136:8000/v2/embed}
     api_key_env: EMBEDDING_API_KEY
+    concurrency: 8                               # simultaneous HTTP requests; independent of engine workers
+    batch_size: 64                               # context records per request
+    timeout: 120
+    retries: 3                                   # maximum attempts per batch
 
   # ── advanced (code defaults; uncomment to tune) ──────────────────────────────
   # queries_per_cluster: 4   multi_hop_chunks: 3   cross_doc: true   candidate_headroom: 1.5
@@ -56,16 +60,10 @@ query_gen:
   # field_map: {text_field: text, id_field: chunk_id, doc_id_field: source_id, path_field: source_path}
   # embedding alt: {backend: nim, model: nvidia/llama-nemotron-embed-1b-v2, endpoint: http://127.0.0.1:8001/v1, input_type: passage}
 
-# ── query_prep — dedup + cluster + sample (offline, MiniLM) ────────────────────
+# ── query_prep — trust generated questions; no question embedding model ────────
 query_prep:
   query_field: query
-  dedup:
-    threshold: 1.0                                # exact dedup only; avoids quadratic semantic dedup at 100k
-    embed_model: /workspace/storage-shared/models/all-MiniLM-L6-v2
-  clustering:
-    algo: kmeans                                  # kmeans | hdbscan | agglomerative
-    k: null                                       # null => heuristic
-    min_cluster_size: 5                           # hdbscan only
+  embedding_enabled: false                       # skip query dedup, embedding, and re-clustering
   sample:
     n_target: 100000                               # select exactly this many seeds when available
     seed: 7

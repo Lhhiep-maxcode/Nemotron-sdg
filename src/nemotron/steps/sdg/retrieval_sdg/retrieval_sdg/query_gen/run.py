@@ -146,14 +146,15 @@ def run_query_gen(models: Dict[str, Any], *,
         with activity(f"query_gen round {rnd}: load/embed/cluster", enabled=progress):
             cp, npool, kind = _make_cp(rseed, plan["pool_size"], plan["n_clusters"])
         nclf = len(set(cp.labels))
-        units = sample_units(cp, n_cand, kind_weights=kind_weights,
-                             multi_hop_chunks=multi_hop_chunks, cross_doc=cross_doc, seed=rseed)
-        if require_multi_hop:
-            original_count = len(units)
-            units = [unit for unit in units if unit.kind == "multi_hop" and len(unit.chunks) >= 2
-                     and (not cross_doc or len({ch.doc_id for ch in unit.chunks if ch.doc_id}) >= 2)]
-            log(f"[query_gen] strict multi-hop: {len(units)}/{original_count} candidates span "
-                f"multiple {'documents' if cross_doc else 'chunks'}")
+        with activity(f"query_gen round {rnd}: group source documents", enabled=progress):
+            units = sample_units(cp, n_cand, kind_weights=kind_weights,
+                                 multi_hop_chunks=multi_hop_chunks, cross_doc=cross_doc, seed=rseed)
+            if require_multi_hop:
+                original_count = len(units)
+                units = [unit for unit in units if unit.kind == "multi_hop" and len(unit.chunks) >= 2
+                         and (not cross_doc or len({ch.doc_id for ch in unit.chunks if ch.doc_id}) >= 2)]
+                log(f"[query_gen] strict multi-hop: {len(units)}/{original_count} candidates span "
+                    f"multiple {'documents' if cross_doc else 'chunks'}")
 
         if dry_run:
             from collections import Counter

@@ -14,6 +14,7 @@ dependencies = [
     "pyyaml",
     "omegaconf",                # pipeline YAML loading
     "tqdm",                    # parent-owned progress and preparation visibility
+    "httpx",                   # async embedding requests with bounded concurrency
 ]
 
 [project.optional-dependencies]

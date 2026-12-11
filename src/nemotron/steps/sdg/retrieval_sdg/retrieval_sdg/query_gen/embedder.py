@@ -29,8 +29,11 @@ All return L2-normalized float32 vectors so the cluster backends work unchanged.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Any, Callable, List, Optional
+
+import httpx
 
 from ..progress import log, progress_bar
 
@@ -48,94 +51,135 @@ def minilm_embedder(model_name: str = "", *, progress: bool = False) -> Callable
     return lambda texts: embed_texts(texts, model_name, progress=progress)
 
 
-def nim_embedder(model: str, endpoint: str, api_key_env: str = "", *, input_type: str = "passage",
-                 batch_size: int = 64, timeout: int = 120,
-                 progress: bool = False) -> Callable[[List[str]], Any]:
-    """OpenAI-style /v1/embeddings client (NVIDIA embedding NIM). ``endpoint`` is the base
-    (…/v1). ``input_type`` is the NIM passage/query hint used by the retriever's ingester."""
-    import numpy as np
-    import requests
-
-    url = endpoint.rstrip("/") + "/embeddings"
+def _http_embedder(endpoint, make_payload, parse_vectors, *, backend, api_key_env,
+                   batch_size, concurrency, timeout, retries, progress):
+    """Bound HTTP requests and restore batch results to their original row offsets."""
+    if batch_size < 1 or concurrency < 1 or retries < 1 or timeout <= 0:
+        raise ValueError("Embedding batch_size, concurrency, retries, and timeout must be positive")
     key = os.environ.get(api_key_env, "") if api_key_env else ""
-    headers = {"Content-Type": "application/json"}
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
 
-    def embed(texts: List[str]):
-        vecs: List[List[float]] = []
-        with progress_bar(total=len(texts), desc="Embed source (NIM)", unit="record", enabled=progress) as bar:
-            for i in range(0, len(texts), batch_size):
-                batch = [t or " " for t in texts[i:i + batch_size]]
-                payload: dict = {"model": model, "input": batch}
-                if input_type:
-                    payload["input_type"] = input_type
-                resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
-                resp.raise_for_status()
-                data = sorted(resp.json()["data"], key=lambda d: d.get("index", 0))
-                vecs.extend(d["embedding"] for d in data)
-                bar.update(len(batch))
-        return _l2_normalize(np.asarray(vecs, dtype="float32"))
+    async def embed_all(texts):
+        import numpy as np
+
+        output = None
+        batches = iter(range(0, len(texts), batch_size))
+        limits = httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency)
+        with progress_bar(total=len(texts), desc=f"Embed source ({backend})", unit="record",
+                          enabled=progress) as bar:
+            async with httpx.AsyncClient(headers=headers, timeout=timeout, limits=limits,
+                                          follow_redirects=True) as client:
+                async def worker():
+                    nonlocal output
+                    for start in batches:
+                        # next(batches) has no await: each async worker takes a
+                        # distinct batch, with at most `concurrency` in flight.
+                        batch = [text or " " for text in texts[start:start + batch_size]]
+                        for attempt in range(retries):
+                            try:
+                                response = await client.post(endpoint, json=make_payload(batch))
+                                response.raise_for_status()
+                                vectors = np.asarray(parse_vectors(response.json()), dtype="float32")
+                                if vectors.ndim != 2 or vectors.shape[0] != len(batch) or vectors.shape[1] == 0:
+                                    raise ValueError(f"Embedding batch {start // batch_size + 1}: "
+                                                     f"expected {len(batch)} vectors, got shape {vectors.shape}")
+                                vectors = _l2_normalize(vectors)
+                                if output is None:
+                                    output = np.empty((len(texts), vectors.shape[1]), dtype="float32")
+                                elif output.shape[1] != vectors.shape[1]:
+                                    raise ValueError("Embedding dimensions changed between batches")
+                                output[start:start + len(batch)] = vectors
+                                bar.update(len(batch))
+                                break
+                            except httpx.HTTPError as exc:
+                                status = getattr(getattr(exc, "response", None), "status_code", None)
+                                log(f"[embedding] batch {start // batch_size + 1}: {type(exc).__name__}, "
+                                    f"status={status}, attempt {attempt + 1}/{retries}")
+                                if attempt == retries - 1:
+                                    raise
+                                await asyncio.sleep(2 * (attempt + 1))
+
+                count = min(concurrency, (len(texts) + batch_size - 1) // batch_size)
+                tasks = [asyncio.create_task(worker()) for _ in range(count)]
+                try:
+                    await asyncio.gather(*tasks)
+                except BaseException:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+        return output
+
+    def embed(texts):
+        import numpy as np
+
+        log(f"[embedding] backend={backend}, records={len(texts)}, batch_size={batch_size}, "
+            f"concurrency={concurrency}")
+        if not texts:
+            return np.empty((0, 0), dtype="float32")
+        return asyncio.run(embed_all(texts))
 
     return embed
 
 
+def nim_embedder(model: str, endpoint: str, api_key_env: str = "", *, input_type: str = "passage",
+                 batch_size: int = 64, timeout: int = 120,
+                 progress: bool = False, concurrency: int = 1, retries: int = 1) -> Callable[[List[str]], Any]:
+    """OpenAI-style /v1/embeddings client (NVIDIA embedding NIM). ``endpoint`` is the base
+    (…/v1). ``input_type`` is the NIM passage/query hint used by the retriever's ingester."""
+    url = endpoint.rstrip("/") + "/embeddings"
+
+    def payload(batch):
+        body = {"model": model, "input": batch}
+        if input_type:
+            body["input_type"] = input_type
+        return body
+
+    def parse(body):
+        data = sorted(body["data"], key=lambda item: item.get("index", 0))
+        if all("index" in item for item in data) and [item["index"] for item in data] != list(range(len(data))):
+            raise ValueError("Embedding response has duplicate or missing row indices")
+        return [item["embedding"] for item in data]
+
+    return _http_embedder(url, payload, parse, backend="NIM", api_key_env=api_key_env,
+                          batch_size=batch_size, concurrency=concurrency, timeout=timeout,
+                          retries=retries, progress=progress)
+
+
 def cohere_embedder(endpoint: str, *, input_type: str = "document", api_key_env: str = "",
                     batch_size: int = 64, timeout: int = 120,
-                    retries: int = 3, progress: bool = False) -> Callable[[List[str]], Any]:
+                    retries: int = 3, progress: bool = False, concurrency: int = 1) -> Callable[[List[str]], Any]:
     """Hosted Cohere-style /v2/embed endpoint (e.g. Nemotron-3-Embed on Lepton/vLLM).
 
     Request  {"texts": [...], "input_type": "document"|"query"}
     Response {"embeddings": {"float": [[...]]}}   (already L2-normalized)
     Use ``document`` for chunks (== the model's "passage: " prefix).
     """
-    import time
-    import numpy as np
-    import requests
-
-    key = os.environ.get(api_key_env, "") if api_key_env else ""
-    headers = {"Content-Type": "application/json"}
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
-
-    def embed(texts: List[str]):
-        vecs: List[List[float]] = []
-        with progress_bar(total=len(texts), desc="Embed source (Cohere)", unit="record", enabled=progress) as bar:
-            for i in range(0, len(texts), batch_size):
-                batch = [t or " " for t in texts[i:i + batch_size]]
-                for attempt in range(retries):
-                    try:
-                        resp = requests.post(endpoint, json={"texts": batch, "input_type": input_type},
-                                             headers=headers, timeout=timeout)
-                        resp.raise_for_status()
-                        vecs.extend(resp.json()["embeddings"]["float"])
-                        break
-                    except requests.RequestException as exc:
-                        log(f"[embedding] batch {i // batch_size + 1}: {type(exc).__name__}, "
-                            f"attempt {attempt + 1}/{retries}")
-                        if attempt == retries - 1:
-                            raise
-                        time.sleep(2 * (attempt + 1))
-                bar.update(len(batch))
-        return _l2_normalize(np.asarray(vecs, dtype="float32"))
-
-    return embed
+    return _http_embedder(endpoint, lambda batch: {"texts": batch, "input_type": input_type},
+                          lambda body: body["embeddings"]["float"], backend="Cohere",
+                          api_key_env=api_key_env, batch_size=batch_size, concurrency=concurrency,
+                          timeout=timeout, retries=retries, progress=progress)
 
 
 def make_embedder(cfg: Optional[dict] = None, *, progress: bool = False) -> Callable[[List[str]], Any]:
     """Resolve an embedder from a config dict (only used for source: jsonl).
 
     cfg keys: backend ("cohere"|"nim"|"minilm"), endpoint, model, api_key_env,
-    input_type, batch_size. Defaults to local MiniLM only if nothing is configured.
+    input_type, batch_size, concurrency, timeout, retries. Defaults to local MiniLM
+    only if nothing is configured. HTTP concurrency defaults to one request.
     """
     cfg = cfg or {}
     backend = (cfg.get("backend") or "minilm").lower()
     if backend in ("cohere", "v2embed"):
         return cohere_embedder(cfg["endpoint"], input_type=cfg.get("input_type", "document"),
                                api_key_env=cfg.get("api_key_env", ""),
-                               batch_size=int(cfg.get("batch_size", 64)), progress=progress)
+                               batch_size=int(cfg.get("batch_size", 64)), progress=progress,
+                               concurrency=int(cfg.get("concurrency", 1)),
+                               timeout=float(cfg.get("timeout", 120)), retries=int(cfg.get("retries", 3)))
     if backend == "nim":
         return nim_embedder(cfg.get("model", ""), cfg["endpoint"], cfg.get("api_key_env", ""),
                             input_type=cfg.get("input_type", "passage"),
-                            batch_size=int(cfg.get("batch_size", 64)), progress=progress)
+                            batch_size=int(cfg.get("batch_size", 64)), progress=progress,
+                            concurrency=int(cfg.get("concurrency", 1)),
+                            timeout=float(cfg.get("timeout", 120)), retries=int(cfg.get("retries", 1)))
     return minilm_embedder(cfg.get("model", ""), progress=progress)

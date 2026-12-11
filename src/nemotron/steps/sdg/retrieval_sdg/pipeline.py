@@ -173,7 +173,7 @@ def run_query_gen(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as f:
-        for s in seeds:
+        for s in progress_bar(seeds, total=len(seeds), desc="Save query JSONL", unit="question", enabled=enabled):
             f.write(json.dumps(s, ensure_ascii=False) + "\n")
     log(f"[query_gen] wrote {len(seeds)} queries -> {out_path}")
     return out_path
@@ -191,17 +191,32 @@ def run_query_prep(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Pat
                          "  run --stage query_gen first (or drop your queries there).")
 
     log(f"[query_prep] loading questions from {inp}")
+    with activity("query_prep: count query JSONL", enabled=enabled), inp.open(encoding="utf-8") as source:
+        query_count = sum(1 for line in source if line.strip())
     with inp.open(encoding="utf-8") as source:
         rows = [json.loads(line) for line in progress_bar(
-            source, desc="Load query JSONL", unit="line", enabled=enabled) if line.strip()]
+            (line for line in source if line.strip()), total=query_count,
+            desc="Load query JSONL", unit="question", enabled=enabled)]
     rows = [r if isinstance(r, dict) else {field: r} for r in rows]
     log(f"[query_prep] loaded {len(rows)} queries from {inp}")
 
     dd_cfg = qp.get("dedup", {})
-    with activity(f"query_prep: deduplicate {len(rows)} queries", enabled=enabled):
-        kept = dedup(rows, threshold=dd_cfg.get("threshold", 0.92),
-                     model_name=dd_cfg.get("embed_model", ""), query_field=field)
-    log(f"[query_prep] deduped -> {len(kept)}")
+    embedding_enabled = bool(qp.get("embedding_enabled", True))
+    if embedding_enabled:
+        with activity(f"query_prep: deduplicate {len(rows)} queries", enabled=enabled):
+            kept = dedup(rows, threshold=dd_cfg.get("threshold", 0.92),
+                         model_name=dd_cfg.get("embed_model", ""), query_field=field)
+        log(f"[query_prep] deduped -> {len(kept)}")
+    else:
+        log("[query_prep] embedding off: questions assumed unique; keeping source cluster IDs")
+        kept = []
+        for row in progress_bar(rows, total=len(rows), desc="Prepare questions (no embedding)",
+                                unit="question", enabled=enabled):
+            if not str(row.get(field, "") or "").strip():
+                continue
+            cluster_id = row.get("cluster_id")
+            row["cluster_id"] = str(cluster_id) if cluster_id is not None and cluster_id != "" else "c000"
+            kept.append(row)
 
     sm = qp.get("sample", {})
     n_target = limit or sm.get("n_target")
@@ -211,21 +226,23 @@ def run_query_prep(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Pat
         if n_target < 1:
             raise SystemExit("[query_prep] engine.num_samples must be positive.")
         if len(kept) < n_target:
-            raise SystemExit(f"[query_prep] only {len(kept)}/{n_target} distinct questions available. "
+            kind = "distinct" if embedding_enabled else "usable"
+            raise SystemExit(f"[query_prep] only {len(kept)}/{n_target} {kind} questions available. "
                              "Increase query_gen.n_queries/max_rounds or provide more usable source data; "
                              "conversation generation has not started.")
 
-    cl = qp.get("clustering", {})
-    with activity(f"query_prep: embed/cluster {len(kept)} queries", enabled=enabled):
-        labels = cluster_queries(kept, algo=cl.get("algo", "kmeans"), k=cl.get("k"),
-                                 min_cluster_size=cl.get("min_cluster_size", 5),
-                                 model_name=dd_cfg.get("embed_model", ""), query_field=field)
-    for r, lab in zip(kept, labels):
-        r["cluster_id"] = f"c{lab:03d}"
-    n_clusters = len(set(labels))
-    log(f"[query_prep] clustered -> {n_clusters} clusters")
+    if embedding_enabled:
+        cl = qp.get("clustering", {})
+        with activity(f"query_prep: embed/cluster {len(kept)} queries", enabled=enabled):
+            labels = cluster_queries(kept, algo=cl.get("algo", "kmeans"), k=cl.get("k"),
+                                     min_cluster_size=cl.get("min_cluster_size", 5),
+                                     model_name=dd_cfg.get("embed_model", ""), query_field=field)
+        for r, lab in zip(kept, labels):
+            r["cluster_id"] = f"c{lab:03d}"
+    log(f"[query_prep] {len({row.get('cluster_id') for row in kept})} question groups")
 
-    picked = sample(kept, n_target, seed=sm.get("seed", 7))
+    with activity("query_prep: select seeds", enabled=enabled):
+        picked = sample(kept, n_target, seed=sm.get("seed", 7))
     log(f"[query_prep] sampled -> {len(picked)}")
 
     # Build seed rows. When persona.hf_dataset / local_path is set, attach one
@@ -236,7 +253,7 @@ def run_query_prep(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Pat
         {"query": str(r.get(field, "")), "cluster_id": r.get("cluster_id", ""),
          "kind": r.get("kind", ""),   # -> planner opening kind (vague => clarify)
          "tools": tools_json}
-        for r in picked
+        for r in progress_bar(picked, total=len(picked), desc="Format seeds", unit="sample", enabled=enabled)
     ]
     pcfg = cfg.get("persona", {}) or {}
     if pcfg.get("enabled", True):
@@ -247,7 +264,7 @@ def run_query_prep(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Pat
 
     seeds_path.parent.mkdir(parents=True, exist_ok=True)
     with seeds_path.open("w", encoding="utf-8") as f:
-        for row in seeds:
+        for row in progress_bar(seeds, total=len(seeds), desc="Save seed JSONL", unit="sample", enabled=enabled):
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
     log(f"[query_prep] wrote {len(seeds)} seeds -> {seeds_path}")
     return seeds_path

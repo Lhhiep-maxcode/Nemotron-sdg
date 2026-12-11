@@ -37,6 +37,8 @@ query_gen:
     backend: cohere                               # cohere (/v2/embed) | nim (/v1/embeddings) | minilm (local)
     endpoint: ${oc.env:EMBEDDING_ENDPOINT,http://localhost:8001/v2/embed}
     api_key_env: EMBEDDING_API_KEY
+    concurrency: 1                               # HTTP embedding requests in flight; raise to enable parallel batches
+    batch_size: 64
 
   # ── advanced (code defaults; uncomment to tune) ──────────────────────────────
   # queries_per_cluster: 4   multi_hop_chunks: 3   cross_doc: true   candidate_headroom: 1.5
@@ -50,6 +52,7 @@ query_gen:
 # ── query_prep — dedup + cluster + sample (offline, MiniLM) ────────────────────
 query_prep:
   query_field: query
+  embedding_enabled: true                        # false => assume questions unique; keep source cluster IDs
   dedup:
     threshold: 0.92                               # cosine >= this collapses near-duplicates
     embed_model: sentence-transformers/all-MiniLM-L6-v2

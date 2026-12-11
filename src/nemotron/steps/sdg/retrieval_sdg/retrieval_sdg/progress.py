@@ -25,11 +25,17 @@ def activity(label, enabled=True):
     stopped = threading.Event()
 
     def heartbeat():
-        while not stopped.wait(30):
-            log(f"[{label}] still running ({time.monotonic() - started:.0f}s)")
+        last_report = started
+        while not stopped.wait(1):
+            status.refresh()
+            now = time.monotonic()
+            if now - last_report >= 30:
+                log(f"[{label}] still running ({now - started:.0f}s)")
+                last_report = now
 
     if enabled:
         log(f"[{label}] starting")
+        status = progress_bar(desc=label, bar_format="{desc} | elapsed {elapsed}")
         thread = threading.Thread(target=heartbeat, daemon=True)
         thread.start()
     try:
@@ -45,3 +51,4 @@ def activity(label, enabled=True):
         stopped.set()
         if enabled:
             thread.join()
+            status.close()
