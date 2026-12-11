@@ -173,16 +173,21 @@ def test_preparation_selects_requested_count_from_reserve_questions(tmp_path, mo
     assert len(seeds) == 2 and all(seed["kind"] == "multi_hop" for seed in seeds)
 
 
-def test_impossible_source_capacity_fails_before_llm_generation(tmp_path, monkeypatch):
+def test_reusable_sources_have_no_old_source_count_times_rounds_limit(tmp_path, monkeypatch):
     source = tmp_path / "source.jsonl"
     source.write_text('{"id":"a","content":"A"}\n{"id":"b","content":"B"}\n', encoding="utf-8")
     cfg = {"models": [], "tools": [], "progress": False, "engine": {"num_samples": 100000},
+           "exp_root": str(tmp_path / "experiments"), "exp_name": "reuse",
            "query_gen": {"source": "jsonl", "chunks_path": str(source), "n_queries": 120000,
                          "require_multi_hop": True, "max_rounds": 10,
                          "field_map": {"id_field": "id", "doc_id_field": "id", "text_field": "content"}}}
-    monkeypatch.setattr("retrieval_sdg.query_gen.run_query_gen", lambda *args, **kwargs: pytest.fail("no LLM calls"))
-    with pytest.raises(SystemExit, match="at most 10 multi-hop questions"):
-        pipeline.run_query_gen(cfg, tmp_path, None)
+    def generate(*args, **kwargs):
+        assert kwargs["reuse_sources"] is True and kwargs["n_queries"] == 120000
+        kwargs["output_path"].parent.mkdir(parents=True)
+        kwargs["output_path"].write_text('{"query":"Reusable source question"}\n', encoding="utf-8")
+        return [{"query": "Reusable source question"}]
+    monkeypatch.setattr("retrieval_sdg.query_gen.run_query_gen", generate)
+    assert pipeline.run_query_gen(cfg, tmp_path, None).exists()
 
 
 def test_legal_config_targets_100k_single_turn_multihop_with_question_reserve(tmp_path):

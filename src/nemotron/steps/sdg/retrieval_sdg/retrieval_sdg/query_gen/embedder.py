@@ -30,12 +30,14 @@ All return L2-normalized float32 vectors so the cluster backends work unchanged.
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 import os
 from typing import Any, Callable, List, Optional
 
 import httpx
 
 from ..progress import log, progress_bar
+from .storage import VectorCache, embedding_signature
 
 
 def _l2_normalize(mat):
@@ -52,7 +54,7 @@ def minilm_embedder(model_name: str = "", *, progress: bool = False) -> Callable
 
 
 def _http_embedder(endpoint, make_payload, parse_vectors, *, backend, api_key_env,
-                   batch_size, concurrency, timeout, retries, progress):
+                   batch_size, concurrency, timeout, retries, progress, cache_dir=None, cache_key=None):
     """Bound HTTP requests and restore batch results to their original row offsets."""
     if batch_size < 1 or concurrency < 1 or retries < 1 or timeout <= 0:
         raise ValueError("Embedding batch_size, concurrency, retries, and timeout must be positive")
@@ -63,10 +65,28 @@ def _http_embedder(endpoint, make_payload, parse_vectors, *, backend, api_key_en
         import numpy as np
 
         output = None
-        batches = iter(range(0, len(texts), batch_size))
         limits = httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency)
-        with progress_bar(total=len(texts), desc=f"Embed source ({backend})", unit="record",
-                          enabled=progress) as bar:
+        with ExitStack() as stack:
+            cache = VectorCache(cache_dir, cache_key) if cache_dir is not None else None
+            if cache is not None:
+                stack.callback(cache.close)
+            bar = stack.enter_context(progress_bar(total=len(texts), desc=f"Embed source ({backend})",
+                                                    unit="record", enabled=progress))
+            restored = np.zeros(len(texts), dtype=bool)
+            if cache is not None:
+                for index, vector in cache.cached(texts):
+                    if output is None:
+                        output = np.empty((len(texts), len(vector)), dtype="float32")
+                    if output.shape[1] != len(vector):
+                        raise ValueError("Cached embedding dimensions are inconsistent")
+                    output[index] = vector
+                    restored[index] = True
+                bar.update(int(restored.sum()))
+                log(f"[embedding] restored {int(restored.sum())}/{len(texts)} vectors from cache")
+            pending = np.flatnonzero(~restored).tolist()
+            if not pending:
+                return output
+            batches = iter(range(0, len(pending), batch_size))
             async with httpx.AsyncClient(headers=headers, timeout=timeout, limits=limits,
                                           follow_redirects=True) as client:
                 async def worker():
@@ -74,7 +94,8 @@ def _http_embedder(endpoint, make_payload, parse_vectors, *, backend, api_key_en
                     for start in batches:
                         # next(batches) has no await: each async worker takes a
                         # distinct batch, with at most `concurrency` in flight.
-                        batch = [text or " " for text in texts[start:start + batch_size]]
+                        indices = pending[start:start + batch_size]
+                        batch = [texts[index] or " " for index in indices]
                         for attempt in range(retries):
                             try:
                                 response = await client.post(endpoint, json=make_payload(batch))
@@ -88,7 +109,9 @@ def _http_embedder(endpoint, make_payload, parse_vectors, *, backend, api_key_en
                                     output = np.empty((len(texts), vectors.shape[1]), dtype="float32")
                                 elif output.shape[1] != vectors.shape[1]:
                                     raise ValueError("Embedding dimensions changed between batches")
-                                output[start:start + len(batch)] = vectors
+                                output[indices] = vectors
+                                if cache is not None:
+                                    cache.save(batch, vectors)
                                 bar.update(len(batch))
                                 break
                             except httpx.HTTPError as exc:
@@ -99,7 +122,7 @@ def _http_embedder(endpoint, make_payload, parse_vectors, *, backend, api_key_en
                                     raise
                                 await asyncio.sleep(2 * (attempt + 1))
 
-                count = min(concurrency, (len(texts) + batch_size - 1) // batch_size)
+                count = min(concurrency, (len(pending) + batch_size - 1) // batch_size)
                 tasks = [asyncio.create_task(worker()) for _ in range(count)]
                 try:
                     await asyncio.gather(*tasks)
@@ -124,7 +147,8 @@ def _http_embedder(endpoint, make_payload, parse_vectors, *, backend, api_key_en
 
 def nim_embedder(model: str, endpoint: str, api_key_env: str = "", *, input_type: str = "passage",
                  batch_size: int = 64, timeout: int = 120,
-                 progress: bool = False, concurrency: int = 1, retries: int = 1) -> Callable[[List[str]], Any]:
+                 progress: bool = False, concurrency: int = 1, retries: int = 1,
+                 cache_dir=None, cache_key=None) -> Callable[[List[str]], Any]:
     """OpenAI-style /v1/embeddings client (NVIDIA embedding NIM). ``endpoint`` is the base
     (…/v1). ``input_type`` is the NIM passage/query hint used by the retriever's ingester."""
     url = endpoint.rstrip("/") + "/embeddings"
@@ -143,12 +167,15 @@ def nim_embedder(model: str, endpoint: str, api_key_env: str = "", *, input_type
 
     return _http_embedder(url, payload, parse, backend="NIM", api_key_env=api_key_env,
                           batch_size=batch_size, concurrency=concurrency, timeout=timeout,
-                          retries=retries, progress=progress)
+                          retries=retries, progress=progress, cache_dir=cache_dir,
+                          cache_key=cache_key or embedding_signature(
+                              {"backend": "nim", "endpoint": endpoint, "model": model, "input_type": input_type}))
 
 
 def cohere_embedder(endpoint: str, *, input_type: str = "document", api_key_env: str = "",
                     batch_size: int = 64, timeout: int = 120,
-                    retries: int = 3, progress: bool = False, concurrency: int = 1) -> Callable[[List[str]], Any]:
+                    retries: int = 3, progress: bool = False, concurrency: int = 1,
+                    cache_dir=None, cache_key=None) -> Callable[[List[str]], Any]:
     """Hosted Cohere-style /v2/embed endpoint (e.g. Nemotron-3-Embed on Lepton/vLLM).
 
     Request  {"texts": [...], "input_type": "document"|"query"}
@@ -158,10 +185,12 @@ def cohere_embedder(endpoint: str, *, input_type: str = "document", api_key_env:
     return _http_embedder(endpoint, lambda batch: {"texts": batch, "input_type": input_type},
                           lambda body: body["embeddings"]["float"], backend="Cohere",
                           api_key_env=api_key_env, batch_size=batch_size, concurrency=concurrency,
-                          timeout=timeout, retries=retries, progress=progress)
+                          timeout=timeout, retries=retries, progress=progress, cache_dir=cache_dir,
+                          cache_key=cache_key or embedding_signature(
+                              {"backend": "cohere", "endpoint": endpoint, "input_type": input_type}))
 
 
-def make_embedder(cfg: Optional[dict] = None, *, progress: bool = False) -> Callable[[List[str]], Any]:
+def make_embedder(cfg: Optional[dict] = None, *, progress: bool = False, cache_dir=None) -> Callable[[List[str]], Any]:
     """Resolve an embedder from a config dict (only used for source: jsonl).
 
     cfg keys: backend ("cohere"|"nim"|"minilm"), endpoint, model, api_key_env,
@@ -175,11 +204,13 @@ def make_embedder(cfg: Optional[dict] = None, *, progress: bool = False) -> Call
                                api_key_env=cfg.get("api_key_env", ""),
                                batch_size=int(cfg.get("batch_size", 64)), progress=progress,
                                concurrency=int(cfg.get("concurrency", 1)),
-                               timeout=float(cfg.get("timeout", 120)), retries=int(cfg.get("retries", 3)))
+                               timeout=float(cfg.get("timeout", 120)), retries=int(cfg.get("retries", 3)),
+                               cache_dir=cache_dir, cache_key=embedding_signature(cfg))
     if backend == "nim":
         return nim_embedder(cfg.get("model", ""), cfg["endpoint"], cfg.get("api_key_env", ""),
                             input_type=cfg.get("input_type", "passage"),
                             batch_size=int(cfg.get("batch_size", 64)), progress=progress,
                             concurrency=int(cfg.get("concurrency", 1)),
-                            timeout=float(cfg.get("timeout", 120)), retries=int(cfg.get("retries", 1)))
+                            timeout=float(cfg.get("timeout", 120)), retries=int(cfg.get("retries", 1)),
+                            cache_dir=cache_dir, cache_key=embedding_signature(cfg))
     return minilm_embedder(cfg.get("model", ""), progress=progress)

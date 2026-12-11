@@ -59,7 +59,9 @@ def test_all_passes_auto_count_to_generation_and_keeps_prepared_queries(tmp_path
 
     def generate_queries(models, **kwargs):
         seen["target"] = kwargs["n_queries"]
-        return [{"query": "Generated question one"}, {"query": "Generated question two"}]
+        rows = [{"query": "Generated question one"}, {"query": "Generated question two"}]
+        kwargs["output_path"].write_text("\n".join(map(json.dumps, rows)) + "\n", encoding="utf-8")
+        return rows
 
     def prepare_queries(config, base, limit):
         seen["prep_target"] = config["query_prep"]["sample"]["n_target"]
@@ -76,4 +78,4 @@ def test_all_passes_auto_count_to_generation_and_keeps_prepared_queries(tmp_path
     monkeypatch.setattr(pipeline, "run_generate", generate_conversations)
     monkeypatch.setattr(sys, "argv", ["pipeline.py", "--config", str(config), "--stage", "all"])
     pipeline.main()
-    assert seen == {"target": 2, "prep_target": None, "generated": True}
+    assert seen == {"target": "auto", "prep_target": None, "generated": True}

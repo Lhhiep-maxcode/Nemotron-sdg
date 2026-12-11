@@ -107,22 +107,14 @@ def run_query_gen(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path
     chunks_path = str(_resolve(base, qg["chunks_path"])) if qg.get("chunks_path") else ""
     enabled = bool(cfg.get("progress", True))
     log(f"[query_gen] source={source}, input={chunks_path or qg.get('lancedb')}")
-    n_queries = _query_target(qg, base, limit, progress=enabled)
-    if source == "jsonl" and (enabled or qg.get("require_multi_hop")) and "_input_count" not in qg:
-        from retrieval_sdg.query_gen.corpus import count_chunks
-        qg["_input_count"] = count_chunks(chunks_path, field_map=qg.get("field_map"), progress=enabled)
-    if source == "jsonl" and qg.get("_input_count") == 0:
-        raise SystemExit("[query_gen] no usable input records; check text/ID fields in field_map.")
-    requested = cfg.get("engine", {}).get("num_samples")
-    if source == "jsonl" and qg.get("require_multi_hop") and requested is not None:
-        # Strict multi-hop groups consume at least two source records per unit.
-        maximum = (qg["_input_count"] // 2) * int(qg.get("max_rounds", 3))
-        required = min(int(requested), int(limit)) if limit is not None else int(requested)
-        if required > maximum:
-            raise SystemExit(f"[query_gen] source/round capacity is at most {maximum} multi-hop questions, "
-                             f"below {required} requested samples. Increase source data or max_rounds.")
+    requested_queries = qg.get("n_queries", 400)
+    auto = requested_queries is None or str(requested_queries).strip().lower() == "auto"
+    # The source loader counts while reading once; auto no longer needs a
+    # separate full corpus scan before embedding.
+    n_queries = "auto" if auto and limit is None else _query_target(qg, base, limit)
     log(f"[query_gen] target={n_queries}; embedding backend={qg.get('embedding', {}).get('backend', 'minilm')}")
-    out_path = exp_paths(cfg, base)["queries"]
+    paths = exp_paths(cfg, base)
+    out_path = paths["queries"]
     models = _build_model_clients(cfg)
 
     client = None
@@ -164,18 +156,17 @@ def run_query_gen(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Path
                  min_coverage=float(qg.get("min_coverage", 0.35)),
                  seed=int(qg.get("seed", 7)), max_workers=int(qg.get("max_workers", 8)),
                  dry_run=bool(qg.get("_dry_run", False)), progress=enabled,
-                 input_total=qg.get("_input_count"))
+                 reuse_sources=bool(qg.get("reuse_sources", True)),
+                 neighbor_pool_size=int(qg.get("neighbor_pool_size", 16)),
+                 artifact_path=paths["artifacts"] / "query_gen", output_path=out_path,
+                 checkpoint_config=r)
     if qg.get("_dry_run"):
         return out_path                                    # diagnostics only; nothing written
     if not seeds:                                          # never clobber input_path with an empty file
         raise SystemExit(f"[query_gen] produced 0 queries; refusing to overwrite {out_path}. "
                          "Check the source, endpoint, and validation settings.")
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as f:
-        for s in progress_bar(seeds, total=len(seeds), desc="Save query JSONL", unit="question", enabled=enabled):
-            f.write(json.dumps(s, ensure_ascii=False) + "\n")
-    log(f"[query_gen] wrote {len(seeds)} queries -> {out_path}")
+    log(f"[query_gen] {len(seeds)} questions checkpointed and saved incrementally -> {out_path}")
     return out_path
 
 

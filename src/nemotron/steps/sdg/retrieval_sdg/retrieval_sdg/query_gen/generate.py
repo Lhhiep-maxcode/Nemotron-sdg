@@ -57,9 +57,20 @@ def generate_query(unit: GenUnit, caller: Callable[[str, str], str], *,
     directive = KIND_DIRECTIVES.get(unit.kind, KIND_DIRECTIVES["factual"])
     prompt = QUERY_GEN_TURN.format(passages=_passages(unit, max_chars_per_chunk), directive=directive)
     text = caller(QUERY_GEN_SYSTEM, prompt) or ""
+    return _result(unit, text)
+
+
+def _result(unit, text):
     query = _parse(text)
     if not query:
         return None
     return {"query": query, "kind": unit.kind,
             "source_ids": [c.id for c in unit.chunks],
             "cluster_id": unit.cluster_id}
+
+
+async def agenerate_query(unit: GenUnit, caller, *, max_chars_per_chunk: int = 1600):
+    directive = KIND_DIRECTIVES.get(unit.kind, KIND_DIRECTIVES["factual"])
+    prompt = QUERY_GEN_TURN.format(passages=_passages(unit, max_chars_per_chunk), directive=directive)
+    text = await caller(QUERY_GEN_SYSTEM, prompt)
+    return _result(unit, text or "")

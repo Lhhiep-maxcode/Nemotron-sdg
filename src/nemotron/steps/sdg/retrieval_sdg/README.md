@@ -122,9 +122,10 @@ repairs `raw.jsonl` from those committed results. Keep this checkpoint together 
 the output; a legacy raw file without a checkpoint cannot be safely resumed.
 
 `--stage all` reuses existing prepared seeds once a generation checkpoint exists, so
-re-running it does not repeat query synthesis or clustering. Those upstream stages
-still process the corpus as before and do not have per-sample resume. If stopped
-before generation creates its checkpoint, rerunning `all` repeats preparation.
+re-running it does not repeat query synthesis or clustering. Query synthesis now has
+its own incremental checkpoint and source/vector caches (described below). If stopped
+before conversation generation starts, rerunning `all` resumes saved queries and cached
+source preparation. `query_prep` rebuilds its seed output when interrupted.
 
 Resume modes (`--resume` overrides `engine.resume`):
 
@@ -156,10 +157,12 @@ The input and generation bars deliberately have separate totals:
 
 | Bar | Total / meaning |
 |---|---|
-| Count source JSONL | Counts usable records; the final total becomes known after the scan |
-| Read source JSONL | Number of usable source JSONL records, including records scanned but not sampled |
-| Embed source | Number of source records selected for embedding |
-| Generate questions | Actual candidate questions attempted in the current round; updates in completion order |
+| Read source JSONL once | Counts usable source records during the single input pass; total becomes known after the scan |
+| Load cached source pool | Number of source records restored from the saved pool on restart |
+| Embed source | Pool records; completed cached vectors count immediately, only missing vectors need requests |
+| Build reusable question groups | Question groups prepared lazily as request slots become available |
+| Question attempts | Candidate requests completed in the current top-up pass |
+| Saved synthetic queries | Target question count; starts at checkpointed queries and advances after durable saving |
 | Load/prepare questions | Input question JSONL records; question embedding can be disabled |
 | Format/save seed JSONL | Number of selected seeds being formatted/written |
 | Conversations completed | Number of prepared seed JSONL records selected for generation (capped by `--limit`) |
@@ -207,6 +210,9 @@ The count and hop settings are explicit:
 ```yaml
 query_gen:
   n_queries: 120000
+  pool_size: all
+  reuse_sources: true
+  neighbor_pool_size: 16
   coarse: {enabled: false}
   max_rounds: 10
   kind_weights: {multi_hop: 1}
@@ -236,11 +242,14 @@ engine:
 ```
 
 Question synthesis targets 120,000 questions to provide a reserve before selecting
-100,000 seeds. Coarse sampling is off, removing its default 10,000-record
-cap; the main embedding/clustering remains. Strict multi-hop question generation
+100,000 seeds. The entire source corpus is loaded, embedded, and clustered once,
+then cached. Coarse sampling is off; `pool_size: all` also bypasses coarse downsampling
+to retain every source. Strict multi-hop question generation
 rejects factual/singleton fallbacks and requires at least two mapped document IDs.
 The cluster count is capped for small smoke batches so groups can still contain
-multiple documents. Top-up is bounded to ten rounds. `query_prep.embedding_enabled:
+multiple documents. Sources can be reused across question jobs, so the question count
+is no longer capped at one question per source group. Top-up is bounded to ten
+query-only passes and does not reload/embed/cluster the pool. `query_prep.embedding_enabled:
 false` assumes generated questions are unique and skips query deduplication,
 embedding, and re-clustering entirely. No question `embed_model` is needed in this
 mode; source cluster IDs are retained (missing IDs use one default group). Blank
@@ -250,7 +259,7 @@ original query embedding/dedup/clustering path.
 
 `engine.num_samples` caps selected seeds and requires that many usable prepared
 questions before expensive conversation generation. A successful full run in this
-fresh experiment saves 100,000 non-empty raw conversations. If source/round capacity
+fresh experiment saves 100,000 non-empty raw conversations. If question generation
 or preparation is insufficient, the run reports the shortfall instead of claiming
 the target is complete. The 20,000 reserve does not guarantee that an arbitrarily
 small corpus or failing endpoint can supply the target. Increase input data,
@@ -314,8 +323,80 @@ preparation settings.
 
 ### Query generation flow
 
-Both source modes converge on the same clustering, generation, optional validation, and
-bounded top-up loop.
+The flow is now:
+
+```text
+read sources once -> embed once -> cluster once -> cache pool
+                                                    |
+                      build reusable multi-hop groups
+                                                    |
+                    async question requests -> checkpoint -> queries.jsonl
+                                                    |
+                    top up failed/duplicate questions using the same pool
+```
+
+`pool_size: all` uses the entire usable JSONL corpus. An integer such as `8192` instead
+keeps one fixed reservoir sample, which is also embedded just once. It trades source
+coverage for lower initial embedding/memory/storage costs; it does not cap the number
+of questions when `reuse_sources: true` is enabled. `neighbor_pool_size` controls how
+many close neighbours can be varied when an anchor is reused. Source clusters are
+visited round-robin, and each cluster's anchors cycle through shuffled source records.
+Multi-hop jobs select related neighbours, preferring different mapped document IDs.
+The same source may appear in many questions, but a group does not repeat a source
+record within itself. Saved question text is deduplicated across passes and restarts.
+
+`query_gen.max_workers` bounds native async LLM requests. The implementation creates
+only that many workers and builds question groups lazily; it does not submit 120,000
+requests at once. The first pass attempts the target count, and later passes only fill
+failed/rejected/duplicate questions. They reuse the same embeddings and cluster labels.
+
+### Query cache, incremental saving, and resume
+
+Each successful unique question is committed to SQLite and appended/flushed to
+`output/queries.jsonl` immediately in completion order. The file appears before
+question generation finishes. `seeds.jsonl` still appears after `query_prep` completes,
+and `raw.jsonl` is still saved per completed conversation. Normal `--stage all` waits
+for query generation to finish before reading the question file for preparation.
+
+Artifacts live under the experiment's `artifacts/query_gen/`:
+
+| Artifact | Purpose |
+|---|---|
+| `queries.sqlite3` | Durable question records, duplicate keys, and resume cursor |
+| `source_cache/pool-*/sources.jsonl` | Selected source text and provenance; avoids re-reading the original corpus |
+| `source_cache/pool-*/clusters-*/vectors.npy` | Completed source embedding matrix, loaded via memory mapping on restart |
+| `source_cache/pool-*/clusters-*/labels.json` | Completed cluster labels |
+| `embedding_cache/vectors-*.sqlite3` | Per-text HTTP embedding cache; successful batches survive interruption before the full pool is ready |
+
+Re-run the same command and experiment name to resume. Completed questions are skipped;
+missing questions use fresh jobs from the cached pool. If embedding was interrupted,
+only missing context vectors are requested again. If all questions are already saved,
+query generation skips source preparation entirely. Partial output-file writes are
+repaired from SQLite on restart without duplicating committed questions. A failure
+does not return a partially filled embedding matrix.
+
+Cache signatures include source path/size/modification time, field mapping, pool
+selection, embedding model/endpoint/input type, and clustering configuration. Question
+checkpoints also check question-model parameters, prompts, and grouping/validation
+settings. Incompatible settings fail explicitly instead of mixing data. You may change
+request concurrency, batch size, timeout, query target, and top-up budget while resuming.
+If the embedding weights change behind the same endpoint/model name, set
+`query_gen.embedding.cache_revision` to a new value and use a new experiment.
+
+Keep the artifacts with the experiment output. Only one query-generation writer may
+use an experiment at a time. Query resume is automatic; the existing `--resume` flag
+continues to control conversation-generation checkpoints. For fresh query generation,
+use a new `exp_name`. Files produced by the older code have no query checkpoint:
+they cannot be adopted safely automatically. Use a new experiment for the cached
+workflow, or use `--stage query_prep` / `--stage generate` to consume a complete existing
+`queries.jsonl` without regenerating it. Embeddings/questions that the old running
+process kept only in RAM cannot be recovered by the new cache.
+
+The first cached run must perform the one-time embedding/clustering work. With
+`pool_size: all`, its matrix and source-text snapshot are larger than the former
+8192-record pool. Subsequent query top-ups and compatible restarts reuse that work.
+JSONL source caching is automatic; LanceDB still loads its precomputed vectors once
+per run. LanceDB users should version their source settings when the table changes.
 
 `query_gen.n_queries` sets the target number of synthesized seed questions before
 query deduplication and conversation generation. With `source: jsonl`, set it to
@@ -332,12 +413,12 @@ query_gen:
     doc_id_field: id
 ```
 
-Counting streams the input file using the same field mapping and filtering as query
-generation: blank/invalid JSON lines, non-object rows, empty text, and rows without
-a mapped chunk/document ID are skipped. This requires one additional read of the
-file, with constant counting memory. `--limit N` overrides the target. When progress is
-enabled, explicit targets are also preceded by a source count to size the input bar.
-Explicit integer targets keep their original behavior; omitting `n_queries`
+The input count is collected during the single source-reading pass using the configured
+field mapping: blank/invalid JSON lines, non-object rows, empty text, and rows without
+a mapped chunk/document ID are skipped. Auto uses the full usable corpus count even
+when `pool_size` selects a bounded subset; it no longer requires a separate source
+scan. `--limit N` overrides the question target, but does not shrink an explicitly
+configured source pool. Explicit integer targets keep their original behavior; omitting `n_queries`
 still defaults to 400. Auto counting applies to JSONL sources only.
 
 For example, 10,000 usable input rows means a target of 10,000 seed questions. The

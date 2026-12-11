@@ -32,10 +32,13 @@ query_gen:
     doc_id_field: lawId
 
   n_queries: 120000                               # reserve questions before exact dedup + selecting 100k seeds
+  pool_size: all                                 # read/embed the entire corpus once, then reuse its cache
+  reuse_sources: true                            # source groups can support more questions than source count
+  neighbor_pool_size: 16                         # vary related neighbours for each reused anchor
   max_workers: 256                                 # concurrency
   validate: false                                 # no answerability gate (quality is judged downstream)
   coarse: {enabled: false}                        # remove the default 10k candidate cap
-  max_rounds: 10                                  # bounded top-up attempts for failed/duplicate questions
+  max_rounds: 10                                  # query-only top-ups; never reload/re-embed the source pool
   kind_weights: {multi_hop: 1}                     # only multi-hop questions
   require_multi_hop: true                         # reject singleton/factual fallbacks
   multi_hop_chunks: 3

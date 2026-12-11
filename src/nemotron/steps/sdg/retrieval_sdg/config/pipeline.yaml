@@ -29,6 +29,9 @@ query_gen:
   # lancedb: {uri: ./lancedb, table: my-table}
 
   n_queries: auto                                 # auto = usable JSONL input rows; or a positive integer target
+  pool_size: all                                 # fixed source pool cached across query passes/restarts
+  reuse_sources: true
+  neighbor_pool_size: 16
   max_workers: 16                                 # concurrency
   validate: false                                 # no answerability gate (quality is judged downstream)
   coarse: {enabled: true}                         # MiniLM coarse pre-clustering for topic diversity

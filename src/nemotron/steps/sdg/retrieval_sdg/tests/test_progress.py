@@ -61,7 +61,7 @@ def _mock_query_pool(monkeypatch, tmp_path):
     return module, source
 
 
-def test_question_progress_advances_before_slow_first_result_and_preserves_order(tmp_path, monkeypatch):
+def test_question_progress_advances_before_slow_first_result_in_completion_order(tmp_path, monkeypatch):
     module, source = _mock_query_pool(monkeypatch, tmp_path)
     release = threading.Event()
     bars = []
@@ -94,7 +94,7 @@ def test_question_progress_advances_before_slow_first_result_and_preserves_order
     finally:
         release.set()
         worker.join(timeout=5)
-    assert results == [{"query": "0"}, {"query": "1"}]
+    assert results == [{"query": "1"}, {"query": "0"}]
 
 
 def test_query_failure_is_logged_instead_of_silently_dropped(tmp_path, monkeypatch):
