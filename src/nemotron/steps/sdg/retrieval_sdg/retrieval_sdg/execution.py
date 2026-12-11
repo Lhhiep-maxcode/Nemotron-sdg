@@ -1,0 +1,287 @@
+"""Per-sample persistence and process scheduling around the original DD pipeline."""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+import hashlib
+import json
+import multiprocessing as mp
+import os
+from pathlib import Path
+from queue import Empty
+import signal
+import sqlite3
+import traceback
+import uuid
+
+
+SAMPLE_ID = "__retrieval_sdg_sample_id"
+EXECUTION_KEYS = {"resume", "artifact_path", "max_parallel_workers", "buffer_size",
+                  "num_process", "concurrency_per_process"}
+_sink = None
+_concurrency = 1
+_semaphore = None
+
+
+def fingerprint(cfg):
+    # Scheduling may change between attempts; generation settings may not.
+    relevant = {k: cfg.get(k) for k in
+                ("models", "providers", "tools", "retrieval", "persona", "engine",
+                 "column_name", "metadata_fields")}
+    relevant["engine"] = {k: v for k, v in (cfg.get("engine") or {}).items()
+                          if k not in EXECUTION_KEYS}
+    return hashlib.sha256(json.dumps(relevant, sort_keys=True).encode()).hexdigest()
+
+
+def seed_rows(path, limit=None):
+    count = 0
+    with Path(path).open("rb") as source:
+        for line_number, line in enumerate(source):
+            if not line.strip():
+                continue
+            if limit is not None and count >= limit:
+                break
+            row = json.loads(line)
+            if not isinstance(row, dict) or SAMPLE_ID in row:
+                raise ValueError(f"Invalid/reserved seed fields on line {line_number + 1}")
+            sample_id = hashlib.sha256(str(line_number).encode() + b":" + line).hexdigest()
+            yield sample_id, row
+            count += 1
+
+
+def export_row(rec, cfg):
+    """Keep the original raw.jsonl schema and empty-conversation filtering."""
+    eng = cfg.get("engine", {})
+    src = rec.get(eng.get("column_name", cfg.get("column_name", "conversation_messages")))
+    try:
+        messages = json.loads(src) if isinstance(src, str) else src
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not messages:
+        return None
+    row = {"messages": messages, "tools": cfg["tools"]}
+    meta = eng.get("metadata_fields", cfg.get("metadata_fields", [
+        "kind", "difficulty", "cluster_id", "hops_taken", "conversation_status",
+        "trajectory_judgment", "retrieval_log"]))
+    row.update({key: rec[key] for key in meta if key in rec})
+    return row
+
+
+class Checkpoint:
+    """SQLite is authoritative; raw.jsonl is an immediately flushed export.
+
+    Commit the result before appending raw. On restart, rebuild raw atomically
+    from committed results, repairing even an interrupted write without duplicates.
+    The internal seed ID is never added to the original output schema.
+    """
+
+    def __init__(self, directory, raw, cfg, seeds, resume="if_possible"):
+        self.directory, self.raw = Path(directory), Path(raw)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.path = self.directory / "samples.sqlite3"
+        self.lock = sqlite3.connect(self.directory / "writer-lock.sqlite3", timeout=0)
+        try:
+            self.lock.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as exc:
+            self.lock.close()
+            raise RuntimeError("Another generation run is using this experiment") from exc
+        self.db = None
+        self.output = None
+        try:
+            if resume not in {"never", "if_possible", "always"}:
+                raise ValueError(f"Invalid resume mode: {resume}")
+            if resume == "always" and not self.path.exists():
+                raise ValueError("No sample checkpoint to resume; use --resume if_possible")
+            self.db = sqlite3.connect(self.path)
+            self.db.execute("PRAGMA synchronous=FULL")
+            self.db.execute("CREATE TABLE IF NOT EXISTS metadata (value TEXT NOT NULL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS samples "
+                            "(id TEXT PRIMARY KEY, payload TEXT)")
+            with Path(seeds).open("rb") as source:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            manifest = json.dumps({"version": 1, "config": fingerprint(cfg),
+                                   "seeds": digest.hexdigest()}, sort_keys=True)
+            previous = self.db.execute("SELECT value FROM metadata").fetchone()
+            if previous:
+                if resume == "never":
+                    raise ValueError("Experiment already has a checkpoint; use a new exp_name or resume")
+                if previous[0] != manifest:
+                    raise ValueError("Seeds or generation config changed; use a new exp_name")
+            else:
+                if self.raw.exists() and self.raw.stat().st_size:
+                    raise ValueError("Existing raw output has no sample checkpoint; use a new exp_name")
+                self.db.execute("INSERT INTO metadata VALUES (?)", (manifest,))
+                self.db.commit()
+            self.done = {row[0] for row in self.db.execute("SELECT id FROM samples")}
+            self.raw.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.raw.with_suffix(".jsonl.recover")
+            with temporary.open("w", encoding="utf-8", newline="\n") as output:
+                for (payload,) in self.db.execute(
+                        "SELECT payload FROM samples WHERE payload IS NOT NULL ORDER BY rowid"):
+                    output.write(payload + "\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, self.raw)
+            self.output = self.raw.open("a", encoding="utf-8", newline="\n")
+        except BaseException:
+            self.close()
+            raise
+
+    def save(self, sample_id, row):
+        if sample_id in self.done:
+            return
+        payload = json.dumps(row, ensure_ascii=False, default=str) if row is not None else None
+        with self.db:
+            self.db.execute("INSERT INTO samples VALUES (?, ?)", (sample_id, payload))
+        self.done.add(sample_id)
+        if payload is not None:
+            self.output.write(payload + "\n")
+            self.output.flush()
+            os.fsync(self.output.fileno())
+
+    def close(self):
+        if self.output:
+            self.output.close()
+        if self.db:
+            self.db.close()
+        self.lock.close()
+
+
+async def sample_slot():
+    global _semaphore
+    if _semaphore is None:
+        _semaphore = asyncio.Semaphore(_concurrency)
+        # The original generator runs its sync conversation in asyncio.to_thread.
+        asyncio.get_running_loop().set_default_executor(
+            ThreadPoolExecutor(max_workers=_concurrency))
+    return _semaphore
+
+
+def publish_completed(result):
+    if _sink is not None:
+        _sink(result)
+
+
+def _worker(cfg, seed_path, artifact_path, count, concurrency, events, index):
+    global _sink, _concurrency, _semaphore
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # parent owns cancellation
+    try:
+        import data_designer.config as dd
+        from data_designer.config.run_config import RunConfig, ResumeMode
+        from data_designer.interface import DataDesigner
+        from pipeline import build_config_builder, _build_model_clients
+        from retrieval_sdg.core.llm import configure_direct_clients
+
+        _concurrency, _semaphore = concurrency, None
+        _sink = lambda rec: events.put(("sample", rec[SAMPLE_ID], export_row(rec, cfg)))
+        configure_direct_clients(_build_model_clients(cfg))
+        cb = build_config_builder(cfg, Path(seed_path), concurrency=concurrency)
+        providers = [dd.ModelProvider(**p) for p in cfg.get("providers", [])]
+        client = DataDesigner(model_providers=providers, artifact_path=Path(artifact_path)) if providers \
+            else DataDesigner(artifact_path=Path(artifact_path))
+        options = {"non_inference_max_parallel_workers": concurrency,
+                   "buffer_size": max(concurrency, int(cfg.get("engine", {}).get("buffer_size") or 100))}
+        for key, value in (("max_in_flight_tasks", concurrency), ("max_concurrent_row_groups", 1)):
+            if key in RunConfig.model_fields:
+                options[key] = value
+        client.set_run_config(RunConfig(**options))
+        client.create(cb, num_records=count, dataset_name="retrieval_sdg", resume=ResumeMode.NEVER)
+        events.put(("finished", index, None))
+    except BaseException:
+        events.put(("error", index, traceback.format_exc()))
+    finally:
+        _sink = None
+        events.close()
+        events.join_thread()
+
+
+@contextmanager
+def _running_workers(processes):
+    started = []
+    try:
+        for process in processes:
+            process.start()
+            started.append(process)
+        yield
+    finally:
+        for process in started:
+            if process.is_alive():
+                process.terminate()
+        for process in started:
+            process.join()
+
+
+def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
+    eng = cfg.get("engine", {})
+    num_process = int(eng.get("num_process", 1))
+    concurrency = int(eng.get("concurrency_per_process", eng.get("max_parallel_workers", 4)))
+    if num_process < 1 or concurrency < 1 or (limit is not None and limit < 1):
+        raise ValueError("num_process, concurrency_per_process, and limit must be positive")
+    artifact_path = Path(artifact_path)
+    with ExitStack() as stack:
+        checkpoint = Checkpoint(artifact_path, raw_path, cfg, seed_path,
+                                str(eng.get("resume", "if_possible")).lower())
+        stack.callback(checkpoint.close)
+        attempt = artifact_path / ("attempt-" + uuid.uuid4().hex)
+        attempt.mkdir()
+        files = [stack.enter_context((attempt / f"seeds-{i}.jsonl").open("w", encoding="utf-8"))
+                 for i in range(num_process)]
+        counts = [0] * num_process
+        selected, pending = set(), set()
+        for sample_id, row in seed_rows(seed_path, limit):
+            selected.add(sample_id)
+            if sample_id in checkpoint.done:
+                continue
+            index = len(pending) % num_process
+            row[SAMPLE_ID] = sample_id
+            files[index].write(json.dumps(row, ensure_ascii=False) + "\n")
+            counts[index] += 1
+            pending.add(sample_id)
+        for output in files:
+            output.close()
+        print(f"[generate] {len(selected) - len(pending)}/{len(selected)} already complete; "
+              f"{len(pending)} pending, processes={num_process}, concurrency/process={concurrency}", flush=True)
+        if not pending:
+            return Path(raw_path)
+        context = mp.get_context("spawn")
+        events = context.Queue(maxsize=max(2, num_process * concurrency * 2))
+        processes = {i: context.Process(target=_worker, args=(
+            cfg, str(attempt / f"seeds-{i}.jsonl"), str(attempt / f"worker-{i}"),
+            count, concurrency, events, i)) for i, count in enumerate(counts) if count}
+        errors, finished = [], set()
+        try:
+            with _running_workers(processes.values()):
+                while len(finished) < len(processes):
+                    try:
+                        kind, key, value = events.get(timeout=0.2)
+                    except Empty:
+                        crashed = [i for i, proc in processes.items()
+                                   if i not in finished and proc.exitcode is not None]
+                        if crashed:
+                            raise RuntimeError(f"Generation workers exited unexpectedly: {crashed}; rerun to resume")
+                        continue
+                    if kind == "sample":
+                        if key not in selected:
+                            raise RuntimeError(f"Unexpected sample ID: {key}")
+                        checkpoint.save(key, value)
+                        pending.discard(key)
+                        print(f"[generate] saved {len(selected) - len(pending)}/{len(selected)}", flush=True)
+                    else:
+                        finished.add(key)
+                        if kind == "error":
+                            errors.append(value)
+                # A terminal event follows all sample events from that worker.
+                for process in processes.values():
+                    process.join(timeout=5)
+        finally:
+            events.close()
+            events.join_thread()
+        missing = pending
+        if errors or missing:
+            raise RuntimeError(f"{len(missing)} samples unfinished; rerun to resume.\n" + "\n".join(errors))
+        print(f"[generate] completed -> {raw_path}", flush=True)
+        return Path(raw_path)

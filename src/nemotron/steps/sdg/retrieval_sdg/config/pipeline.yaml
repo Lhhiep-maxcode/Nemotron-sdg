@@ -154,13 +154,15 @@ tools:
 
 # ── engine — seeds -> raw trajectories ────────────────────────────────────────
 engine:
-  resume: if_possible                             # never | if_possible | always (re-run --stage generate to resume)
+  resume: if_possible                             # never | if_possible | always; resumes individual samples
   column_name: conversation_messages
   metadata_fields: [cluster_id, hops_taken, conversation_status, trajectory_judgment, retrieval_log,
                     compression, persona]
 
-  max_parallel_workers: 8                          # trajectories generated in parallel (raise = faster, bounded by endpoint)
-  # buffer_size: 50                                # optional; default = max(max_parallel_workers, num_records//10)
+  num_process: 1                                  # each process handles a shard of the prepared seeds
+  concurrency_per_process: 8                      # simultaneous conversations per process
+  # max_parallel_workers: 8                        # legacy fallback if concurrency_per_process is absent
+  # buffer_size: 100                               # DD batch size; completed samples save independently
 
   # length: center-weighted, so 3-6 averages ~4-5 turns
   min_turns: 3

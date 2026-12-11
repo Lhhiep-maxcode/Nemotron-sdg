@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -45,7 +46,7 @@ from retrieval_sdg.query_prep import cluster_queries, dedup, sample  # noqa: E40
 
 # engine-block keys that are I/O, not ConversationSimulatorConfig knobs (popped before splat)
 _ENGINE_IO = {"input", "output", "column_name", "metadata_fields", "resume", "artifact_path",
-              "max_parallel_workers", "buffer_size"}   # read directly in run_generate; not config knobs
+              "max_parallel_workers", "buffer_size", "num_process", "concurrency_per_process"}
 
 
 def _resolve(base: Path, p: str) -> Path:
@@ -197,7 +198,7 @@ def run_query_prep(cfg: Dict[str, Any], base: Path, limit: Optional[int]) -> Pat
 
 
 # ── Stage B: conversation generation (Data Designer) ──────────────────────────
-def build_config_builder(cfg: Dict[str, Any], seed_path: Path):
+def build_config_builder(cfg: Dict[str, Any], seed_path: Path, concurrency: Optional[int] = None):
     import data_designer.config as dd
     from retrieval_sdg.conversation.config import ConversationSimulatorConfig
     from retrieval_sdg.core.persona_loader import persona_source_is_external
@@ -206,7 +207,8 @@ def build_config_builder(cfg: Dict[str, Any], seed_path: Path):
         dd.ModelConfig(alias=m["alias"], model=m["model"], provider=m.get("provider", "nvidia"),
                        skip_health_check=True,
                        inference_parameters=dd.ChatCompletionInferenceParams(
-                           **dict(m.get("inference_parameters", {}))))
+                           **{**dict(m.get("inference_parameters", {})),
+                              **({"max_parallel_requests": concurrency} if concurrency else {})}))
         for m in cfg["models"]
     ]
 
@@ -243,62 +245,10 @@ def build_config_builder(cfg: Dict[str, Any], seed_path: Path):
 
 
 def run_generate(cfg: Dict[str, Any], base: Path, seed_path: Path, limit: Optional[int]) -> Path:
-    import data_designer.config as dd
-    from data_designer.config.run_config import ResumeMode
-    from data_designer.interface import DataDesigner
+    from retrieval_sdg.execution import run_incremental
 
-    eng = cfg.get("engine", {})
-    cb = build_config_builder(cfg, seed_path)
-    providers = [dd.ModelProvider(**p) for p in cfg.get("providers", [])]
-
-    # resume from DD's per-row-group checkpoint (stable artifact_path + dataset_name).
-    # if_possible: resume when the config matches, else restart. buffer_size left default
-    # on both runs so it lines up.
-    resume = ResumeMode(str(eng.get("resume", "never")).lower())
-    artifact_path = exp_paths(cfg, base)["artifacts"] / "generate"
-    artifact_path.mkdir(parents=True, exist_ok=True)
-    client = DataDesigner(model_providers=providers, artifact_path=artifact_path) if providers \
-        else DataDesigner(artifact_path=artifact_path)
-
-    n_seeds = sum(1 for l in seed_path.open(encoding="utf-8") if l.strip())
-    n = min(limit, n_seeds) if limit else n_seeds
-
-    # parallel trajectories + row-group size. buffer_size default = num_records/10
-    # (incremental checkpoints), floored at workers so the pool doesn't starve.
-    from data_designer.config.run_config import RunConfig
-    workers = int(eng.get("max_parallel_workers", 4))
-    buffer_size = int(eng.get("buffer_size") or max(workers, n // 10))
-    client.set_run_config(RunConfig(non_inference_max_parallel_workers=workers, buffer_size=buffer_size))
-    print(f"[generate] workers={workers} buffer_size={buffer_size} ({n} records)")
-
-    if resume != ResumeMode.NEVER:
-        print(f"[generate] resume={resume.value} artifacts={artifact_path} (re-run this stage to resume)")
-    result = client.create(cb, num_records=n, dataset_name="retrieval_sdg", resume=resume)
-    records = _records(result)
-
-    out = exp_paths(cfg, base)["raw"]
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tools = cfg["tools"]
-    meta = eng.get("metadata_fields", cfg.get("metadata_fields",
-                   ["kind", "difficulty", "cluster_id", "hops_taken",
-                    "conversation_status", "trajectory_judgment", "retrieval_log"]))
-    n_written = 0
-    with out.open("w", encoding="utf-8") as f:
-        for rec in records:
-            src = rec.get("conversation_messages")
-            try:
-                messages = json.loads(src) if isinstance(src, str) else src
-            except (json.JSONDecodeError, TypeError):
-                continue
-            if not messages:
-                continue
-            row = {"messages": messages, "tools": tools}
-            for mf in meta:
-                if mf in rec:
-                    row[mf] = rec[mf]
-            f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
-            n_written += 1
-    print(f"[generate] {len(records)} generated, {n_written} trajectories -> {out}")
+    paths = exp_paths(cfg, base)
+    out = run_incremental(cfg, seed_path, paths["raw"], paths["artifacts"] / "generate", limit)
     print("  next — judge & filter into the final SFT set:")
     print("    python evaluate.py --config config/pipeline.yaml --judge")
     return out
@@ -316,7 +266,12 @@ def _records(result) -> List[Dict[str, Any]]:
 
 
 # ── driver ────────────────────────────────────────────────────────────────────
+def _cancel_run(signum, frame):
+    raise KeyboardInterrupt
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, _cancel_run)
     ap = argparse.ArgumentParser(description="retrieval_sdg pipeline (query_prep + conversation gen).")
     ap.add_argument("--config", required=True, type=Path)
     ap.add_argument("--stage", choices=["query_gen", "query_prep", "generate", "all"], default="all")
@@ -324,8 +279,10 @@ def main() -> None:
     ap.add_argument("--dry-run", action="store_true",
                     help="query_gen only: embed+cluster+sample and print diagnostics, no LLM/tokens, no write")
     ap.add_argument("--resume", choices=["never", "if_possible", "always"], default=None,
-                    help="generate stage: resume an interrupted run from its last completed "
-                         "row-group checkpoint (overrides engine.resume in the config)")
+                    help="generate stage: skip individually checkpointed samples (overrides engine.resume)")
+    ap.add_argument("--num-process", type=int, default=None, help="number of generation processes")
+    ap.add_argument("--concurrency-per-process", type=int, default=None,
+                    help="maximum simultaneous seed conversations in each process")
     args = ap.parse_args()
 
     from omegaconf import OmegaConf
@@ -333,15 +290,28 @@ def main() -> None:
     base = args.config.resolve().parent
     if args.resume is not None:                         # CLI flag overrides engine.resume
         cfg.setdefault("engine", {})["resume"] = args.resume
+    for name in ("num_process", "concurrency_per_process"):
+        value = getattr(args, name)
+        if value is not None:
+            if value < 1:
+                ap.error(f"--{name.replace('_', '-')} must be positive")
+            cfg.setdefault("engine", {})[name] = value
+    if args.limit is not None and args.limit < 1:
+        ap.error("--limit must be positive")
 
-    # all outputs live under experiments/<exp_name>/. Warn if it already exists (reuse
-    # overwrites; change exp_name to keep both).
     P = exp_paths(cfg, base)
     if not args.dry_run:
-        if P["output"].exists() and any(P["output"].iterdir()):
-            print(f"[pipeline] ⚠️  experiment '{cfg.get('exp_name') or 'default'}' exists at {P['exp']} "
-                  "— outputs will be overwritten (change exp_name to keep both).")
         P["output"].mkdir(parents=True, exist_ok=True)
+
+    # A repeated `all` command must not regenerate/reshuffle the prepared seeds
+    # before checking completed sample IDs. run_generate validates compatibility.
+    checkpoint = P["artifacts"] / "generate" / "samples.sqlite3"
+    if args.stage == "all" and not args.dry_run and checkpoint.exists():
+        print("[pipeline] generation checkpoint found; reusing prepared seeds")
+        run_generate(cfg, base, P["seeds"], args.limit)
+        return
+    if args.stage in ("query_gen", "query_prep") and checkpoint.exists() and not args.dry_run:
+        raise SystemExit("[pipeline] checkpoint exists; use a new exp_name to prepare different seeds")
 
     # Stage 0 (query_gen) is opt-in: explicit --stage query_gen, or "all" when a corpus
     # source (lancedb uri or chunks_path) is configured.
@@ -369,4 +339,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n[pipeline] cancelled; saved samples retained. Re-run with --resume if_possible.", flush=True)
+        raise SystemExit(130)

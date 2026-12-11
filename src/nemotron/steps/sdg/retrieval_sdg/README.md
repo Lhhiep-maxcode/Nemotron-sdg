@@ -19,7 +19,7 @@ The implementation is domain-agnostic. Corpus access, tools, models, endpoints, 
 generation behavior are configured in `config/pipeline.yaml`.
 
 Everything for one run lives under `experiments/<exp_name>/output/`, keyed by the
-top-level `exp_name`. Reusing a name overwrites; change it to keep runs side by side.
+top-level `exp_name`. Reusing a name resumes generation; change it to keep runs side by side.
 
 ## Requirements
 
@@ -74,6 +74,75 @@ python evaluate.py --config config/pipeline.yaml --judge
 preparation and generation. Without a corpus source, it expects `queries.jsonl` in the
 experiment output. `--limit N` caps sampled or generated rows. Paths are derived from
 `exp_name`; pass `--input`/`--out` to `evaluate.py` to use explicit evaluation files.
+
+### Independent generation, concurrency, and resume
+
+This branch starts from `c676a66f`, before the custom knowledge workflow. The original
+query synthesis, global deduplication/clustering, conversation planner, prompts,
+personas, retrieval service, tools, and evaluation logic are retained. No additional
+reasoning capture or thinking-mode request settings are introduced.
+
+Edit the execution settings in `config/pipeline.yaml`:
+
+```yaml
+engine:
+  resume: if_possible
+  num_process: 2
+  concurrency_per_process: 8
+  # Keep the other original engine settings here too.
+```
+
+Then run from this directory:
+
+```bash
+python pipeline.py --config config/pipeline.yaml --stage all
+```
+
+Each process receives a shard of **prepared seed conversations**. It runs up to
+`concurrency_per_process` conversations concurrently using the original async Data
+Designer entry point. The maximum number of simultaneous conversations is
+`num_process * concurrency_per_process`; model-server capacity still bounds throughput.
+The settings can also be overridden on the command line:
+
+```bash
+python pipeline.py --config config/pipeline.yaml --stage generate --num-process 2 --concurrency-per-process 8
+```
+
+Each conversation is checkpointed and appended to `output/raw.jsonl` as soon as it
+finishes, even if other conversations in the same DD batch are still running. Rows
+arrive in completion order and retain the original `messages`, `tools`, and configured
+metadata schema. Internal sample IDs stay in the checkpoint. A conversation that the
+original generator intentionally skips is recorded as complete without adding a raw row.
+
+Press **Ctrl+C** to cancel. Re-run the same command to resume; completed samples are
+skipped and interrupted/failed samples restart from their beginning. On Linux, SIGTERM
+also cancels cleanly. Checkpoints under `artifacts/generate/samples.sqlite3` commit each
+result before exporting it. Following an abrupt interruption, the next invocation
+repairs `raw.jsonl` from those committed results. Keep this checkpoint together with
+the output; a legacy raw file without a checkpoint cannot be safely resumed.
+
+`--stage all` reuses existing prepared seeds once a generation checkpoint exists, so
+re-running it does not repeat query synthesis or clustering. Those upstream stages
+still process the corpus as before and do not have per-sample resume. If stopped
+before generation creates its checkpoint, rerunning `all` repeats preparation.
+
+Resume modes (`--resume` overrides `engine.resume`):
+
+- `if_possible`: start a new experiment or resume a compatible checkpoint (default).
+- `always`: require an existing compatible checkpoint.
+- `never`: require an experiment without a checkpoint; use a new `exp_name` for a fresh run.
+
+You may change process count, concurrency, or DD batch size while resuming. You may
+also increase `--limit` to process more rows from the same prepared seed file; generation
+limits select the first N seed rows before DD shuffles the pending rows. Changing the
+seed file or generation settings requires a new `exp_name`, preventing mixed results.
+Changing `--limit` cannot extend a seed file that preparation previously capped.
+Only one generation writer can use an experiment at a time.
+
+`max_parallel_workers` remains a fallback when `concurrency_per_process` is absent.
+`buffer_size` only controls DD batching; it no longer controls when raw rows are saved.
+The console prints saved/total counts. Errors leave saved samples intact and return
+a failure so the next invocation can retry unfinished samples.
 
 ### Query generation flow
 
