@@ -193,7 +193,11 @@ def test_real_dd_cancel_resume_and_multiprocess_concurrency(tmp_path_factory, st
         assert cli.returncode == 0, cli.stdout + cli.stderr
         assert "reusing prepared seeds" in cli.stderr
         assert "4/4" in cli.stderr
-        assert list(artifacts.glob("attempt-*/worker-*/worker.log"))
+        worker_logs = list(artifacts.glob("attempt-*/worker-*/worker.log"))
+        assert worker_logs
+        log_messages = [path.read_text(encoding="utf-8") for path in worker_logs]
+        assert all("--- Logging error ---" not in message for message in log_messages)
+        assert any("HTTP Request: POST" in message for message in log_messages)
         assert initial_requests == before
         assert len(raw.read_text(encoding="utf-8").splitlines()) == 4
     finally:

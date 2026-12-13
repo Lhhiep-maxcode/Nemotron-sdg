@@ -6,7 +6,9 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import hashlib
+import inspect
 import json
+import logging
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -38,6 +40,11 @@ def fingerprint(cfg):
     return hashlib.sha256(json.dumps(relevant, sort_keys=True).encode()).hexdigest()
 
 
+def seed_id(line_number, line):
+    """Stable ID for a zero-based physical seed line and its exact bytes."""
+    return hashlib.sha256(str(line_number).encode() + b":" + line).hexdigest()
+
+
 def seed_rows(path, limit=None):
     count = 0
     with Path(path).open("rb") as source:
@@ -49,7 +56,7 @@ def seed_rows(path, limit=None):
             row = json.loads(line)
             if not isinstance(row, dict) or SAMPLE_ID in row:
                 raise ValueError(f"Invalid/reserved seed fields on line {line_number + 1}")
-            sample_id = hashlib.sha256(str(line_number).encode() + b":" + line).hexdigest()
+            sample_id = seed_id(line_number, line)
             yield sample_id, row
             count += 1
 
@@ -176,6 +183,17 @@ def _publish_record(rec, cfg, events):
     events.put(("sample", rec[SAMPLE_ID], row))
 
 
+def _configure_worker_logging(log_path):
+    # A FileHandler owns a separate stream. A StreamHandler(sys.stderr) can
+    # outlive temporary redirection when background request threads finish.
+    # Keep this handler alive until logging.shutdown at process exit, after
+    # Python has joined the worker's executor threads.
+    logging.basicConfig(
+        level=logging.INFO, force=True,
+        handlers=[logging.FileHandler(log_path, mode="a", encoding="utf-8")],
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+
 def _worker(cfg, seed_path, artifact_path, count, concurrency, events, index):
     global _sink, _concurrency, _semaphore
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # parent owns cancellation
@@ -184,8 +202,9 @@ def _worker(cfg, seed_path, artifact_path, count, concurrency, events, index):
         worker_path.mkdir(parents=True, exist_ok=True)
         log_path = worker_path / "worker.log"
         events.put(("status", index, f"initializing {count} samples; log={log_path}"))
-        with log_path.open("w", encoding="utf-8", buffering=1) as worker_log, \
+        with log_path.open("a", encoding="utf-8", buffering=1) as worker_log, \
                 redirect_stdout(worker_log), redirect_stderr(worker_log):
+            _configure_worker_logging(log_path)
             import data_designer.config as dd
             from data_designer.config.run_config import RunConfig, ResumeMode
             from data_designer.interface import DataDesigner
@@ -197,10 +216,21 @@ def _worker(cfg, seed_path, artifact_path, count, concurrency, events, index):
             configure_direct_clients(_build_model_clients(cfg))
             cb = build_config_builder(cfg, Path(seed_path), concurrency=concurrency)
             providers = [dd.ModelProvider(**p) for p in cfg.get("providers", [])]
-            client = DataDesigner(model_providers=providers, artifact_path=worker_path) if providers \
-                else DataDesigner(artifact_path=worker_path)
+            client_options = {"artifact_path": worker_path}
+            if providers:
+                client_options["model_providers"] = providers
+            if "auto_configure_logging" in inspect.signature(DataDesigner).parameters:
+                client_options["auto_configure_logging"] = False
+            client = DataDesigner(**client_options)
+            # Older DD versions always configure their own stream handler.
+            # Reattach our independently owned file handler before requests run.
+            _configure_worker_logging(log_path)
             options = {"non_inference_max_parallel_workers": concurrency,
                        "buffer_size": max(concurrency, int(cfg.get("engine", {}).get("buffer_size") or 100))}
+            for key in ("display_tui", "progress_bar"):
+                if key in RunConfig.model_fields:
+                    options[key] = False  # the parent owns the tqdm display
+                    break
             for key, value in (("max_in_flight_tasks", concurrency), ("max_concurrent_row_groups", 1)):
                 if key in RunConfig.model_fields:
                     options[key] = value

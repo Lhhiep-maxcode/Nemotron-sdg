@@ -145,6 +145,42 @@ Only one generation writer can use an experiment at a time.
 Errors leave saved samples intact and return a failure so the next invocation can
 retry unfinished samples.
 
+### Map raw samples to their original questions
+
+`raw.jsonl` is in completion order; its line numbers do not correspond to those in
+`queries.jsonl` or `seeds.jsonl`. The generation checkpoint already stores an exact
+seed ID for every completed raw result. Export these links, including for existing
+runs, with:
+
+```bash
+python -u map_samples.py --config config/legal.yaml --progress
+```
+
+Run after generation finishes, or stop generation with Ctrl+C first. The command
+uses the experiment's writer lock to avoid racing with appends or resume recovery.
+It writes `output/sample_map.jsonl` with one entry per raw row:
+
+```json
+{"raw_line": 1, "sample_id": "<deterministic seed hash>", "seed_line": 37, "query_lines": [108], "query": "Original seed question"}
+```
+
+All line numbers are **one-based physical file lines**. `sample_id` is the internal
+resume ID; `seed_line` identifies its row in `seeds.jsonl`, and `query_lines` lists
+matching rows in `queries.jsonl`. Duplicate question texts list all matching query
+lines because the original seed format did not retain a unique query-row ID.
+The link to the seed remains exact even when personas rephrase the opening user turn.
+
+Keep the original `seeds.jsonl`, `queries.jsonl`, and
+`artifacts/generate/samples.sqlite3` with the raw output. The mapper verifies the seed
+file hash and every raw payload/order against the checkpoint before publishing its
+output. It refuses missing/inconsistent inputs instead of guessing an association.
+An interrupted raw export must first be repaired by resuming generation.
+
+The command reads these inputs and creates a separate mapping file; it does not
+change the raw schema or generation checkpoint. Use `--output /path/to/map.jsonl`
+to choose another destination and rerun the command after more conversations finish
+to refresh the mapping.
+
 ### Progress and logs
 
 Progress is enabled by default (`progress: true` at the top level). Run with:
@@ -191,7 +227,19 @@ than an invented item percentage.
 
 The parent owns the conversation bar. Each Data Designer worker writes detailed logs
 to `artifacts/generate/attempt-*/worker-*/worker.log`; the console prints each log path
-and worker status. To capture console output as well on Linux:
+and worker status. A worker-owned logging FileHandler keeps HTTP request logs,
+warnings, and errors on a separate file stream that stays open through background
+thread shutdown. Data Designer automatic stream-handler configuration is disabled
+where supported (older versions are rebound before generation), and its worker TUI
+is disabled in favour of the parent tqdm bar. This prevents late requests from
+logging to a closed redirected stderr stream; real request/generation errors remain
+visible in the worker log and failure status.
+
+To apply this logging fix to an existing run, stop it with Ctrl+C, update the code,
+and rerun the same `--stage generate ... --resume if_possible` command. Retain the
+same config, seeds, output, and checkpoint; no query preparation is needed.
+
+To capture console output as well on Linux:
 
 ```bash
 python -u pipeline.py --config config/pipeline.yaml --stage all --progress > pipeline.log 2>&1
