@@ -37,6 +37,7 @@ from data_designer.engine.column_generators.generators.base import (
 )
 
 from ..core.llm import call_llm, call_llm_with_majority_vote, configure_direct_clients
+from ..execution import SampleGenerationError
 from ..core.messages import format_history_compact, format_tools_for_prompt
 from ..core.persona import format_persona_for_prompt
 from ..retrieval.client import HttpRetrievalClient
@@ -210,7 +211,7 @@ class ConversationSimulatorGenerator(
             break                                     # empty answer -> try one clean close-out below
 
         if strict and hops < spec.min_hops:
-            raise RuntimeError(f"Insufficient tool hops: {hops}/{spec.min_hops}; retry this sample on resume")
+            raise SampleGenerationError(f"Insufficient tool hops: {hops}/{spec.min_hops}; retry this sample on resume")
 
         # close out: one tool-free call for a real answer. If STILL empty, the turn
         # failed — return produced=False (no stale salvage, no empty message appended).

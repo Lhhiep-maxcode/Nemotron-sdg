@@ -55,7 +55,8 @@ def test_resume_compatibility_and_writer_lock(setup_run):
         Checkpoint(directory, raw, cfg, seeds)
     checkpoint.close()
     scheduling = copy.deepcopy(cfg)
-    scheduling["engine"].update(num_process=7, concurrency_per_process=20, buffer_size=500, resume="always")
+    scheduling["engine"].update(num_process=7, concurrency_per_process=20, buffer_size=500, resume="always",
+                               sample_max_attempts=5, sample_retry_delay=0)
     assert fingerprint(scheduling) == fingerprint(cfg)
     checkpoint = Checkpoint(directory, raw, scheduling, seeds, "always")
     checkpoint.close()

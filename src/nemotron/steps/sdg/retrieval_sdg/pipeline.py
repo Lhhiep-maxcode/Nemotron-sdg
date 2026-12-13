@@ -47,7 +47,8 @@ from retrieval_sdg.progress import activity, log, progress_bar  # noqa: E402
 
 # engine-block keys that are I/O, not ConversationSimulatorConfig knobs (popped before splat)
 _ENGINE_IO = {"input", "output", "column_name", "metadata_fields", "resume", "artifact_path",
-              "max_parallel_workers", "buffer_size", "num_process", "concurrency_per_process", "num_samples"}
+              "max_parallel_workers", "buffer_size", "num_process", "concurrency_per_process", "num_samples",
+              "sample_max_attempts", "sample_retry_delay"}
 
 
 def _resolve(base: Path, p: str) -> Path:
@@ -348,6 +349,8 @@ def main() -> None:
     ap.add_argument("--num-process", type=int, default=None, help="number of generation processes")
     ap.add_argument("--concurrency-per-process", type=int, default=None,
                     help="maximum simultaneous seed conversations in each process")
+    ap.add_argument("--sample-max-attempts", type=int, default=None,
+                    help="bounded attempts per empty/incomplete sample before leaving it unfinished (default: 3)")
     ap.add_argument("--progress", action=argparse.BooleanOptionalAction, default=None,
                     help="show tqdm progress (default: enabled; --no-progress disables bars)")
     args = ap.parse_args()
@@ -362,7 +365,7 @@ def main() -> None:
     enabled = bool(cfg.get("progress", True))
     if args.resume is not None:                         # CLI flag overrides engine.resume
         cfg.setdefault("engine", {})["resume"] = args.resume
-    for name in ("num_process", "concurrency_per_process"):
+    for name in ("num_process", "concurrency_per_process", "sample_max_attempts"):
         value = getattr(args, name)
         if value is not None:
             if value < 1:

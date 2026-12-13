@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from collections import Counter
 from contextvars import ContextVar
 from typing import Any, Dict, List
 
 _DIRECT_CLIENTS: Dict[str, Any] = {}
+logger = logging.getLogger(__name__)
 
 # Holds DD's main event loop while the sync generate() runs in a worker thread.
 DD_EVENT_LOOP: ContextVar = ContextVar("dd_event_loop", default=None)
@@ -74,6 +76,14 @@ def _direct_completion(alias: str, messages: List[Dict[str, Any]], **kwargs):
     if n > 1:
         req["n"] = n
     resp = reg["client"].chat.completions.create(**req)
+    for choice in resp.choices:
+        msg = choice.message
+        if not (getattr(msg, "content", "") or "").strip() and not getattr(msg, "tool_calls", None):
+            usage = getattr(resp, "usage", None)
+            logger.warning("Empty model response: alias=%s model=%s finish_reason=%s "
+                           "completion_tokens=%s max_tokens=%s", alias, reg["model"],
+                           getattr(choice, "finish_reason", None), getattr(usage, "completion_tokens", None),
+                           req.get("max_tokens"))
     if n > 1 and len(resp.choices) >= n:
         return [_choice_to_dict(c) for c in resp.choices]
     return _choice_to_dict(resp.choices[0])

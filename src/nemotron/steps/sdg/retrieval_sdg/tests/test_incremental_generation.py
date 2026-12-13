@@ -197,6 +197,7 @@ def test_real_dd_cancel_resume_and_multiprocess_concurrency(tmp_path_factory, st
         assert worker_logs
         log_messages = [path.read_text(encoding="utf-8") for path in worker_logs]
         assert all("--- Logging error ---" not in message for message in log_messages)
+        assert all("OpenTelemetry metrics are unavailable" not in message for message in log_messages)
         assert any("HTTP Request: POST" in message for message in log_messages)
         assert initial_requests == before
         assert len(raw.read_text(encoding="utf-8").splitlines()) == 4
@@ -204,5 +205,106 @@ def test_real_dd_cancel_resume_and_multiprocess_concurrency(tmp_path_factory, st
         stop_watcher.set()
         watcher.join(timeout=1)
         release.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_real_dd_empty_samples_are_isolated_retried_and_resumable(tmp_path_factory):
+    root = tmp_path_factory.mktemp("retry")
+    state = {"empty": True}
+    openings = Counter()
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/retrieve":
+                response = {"chunks": [{"id": "evidence", "text": "Supporting evidence", "doc_id": "doc"}]}
+            else:
+                query = next(m["content"] for m in body["messages"] if m["role"] == "user")
+                if not any(m["role"] == "tool" for m in body["messages"]):
+                    with lock:
+                        openings[query] += 1
+                message = {"role": "assistant", "content": "Grounded final answer"}
+                if body.get("tool_choice") == "required":
+                    message = {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "call", "type": "function", "function": {
+                            "name": "search", "arguments": json.dumps({"query": query})}}]}
+                elif state["empty"] and query.startswith("bad-"):
+                    message = {"role": "assistant", "content": ""}
+                response = {"id": "local", "object": "chat.completion", "created": 0, "model": "mock",
+                            "choices": [{"index": 0, "message": message,
+                                         "finish_reason": "length" if not message["content"] and
+                                         not message.get("tool_calls") else "stop"}],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 10, "total_tokens": 11}}
+            encoded = json.dumps(response).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    endpoint = f"http://127.0.0.1:{server.server_port}"
+    tools = [{"function": {"name": "search", "parameters": {"type": "object",
+              "properties": {"query": {"type": "string"}}, "required": ["query"]}}}]
+    cfg = {"progress": True, "tools": tools, "persona": {"enabled": False},
+           "providers": [{"name": "local", "endpoint": endpoint + "/v1"}],
+           "models": [{"alias": alias, "provider": "local", "model": "mock",
+                       "inference_parameters": {"max_tokens": 100}}
+                      for alias in ("assistant_model", "user_model", "aux_response_model", "judge_model")],
+           "retrieval": {"endpoint": endpoint + "/retrieve", "tools": ["search"],
+                         "field_map": {"results_path": "chunks"}},
+           "engine": {"num_samples": 14, "num_process": 1, "concurrency_per_process": 2,
+                      "buffer_size": 4, "min_turns": 1, "max_turns": 1, "min_hops": 3, "max_steps": 5,
+                      "strict_min_hops": True, "allow_clarify": False, "persona_voice": False,
+                      "force_first_tool": True, "gate_query": False, "inline_judge": False}}
+    seeds, raw, directory = root / "seeds.jsonl", root / "raw.jsonl", root / "g"
+    queries = [f"bad-{index}" for index in range(12)] + ["fast-a", "fast-b"]
+    seeds.write_text("".join(json.dumps({"query": query, "kind": "multi_hop", "tools": json.dumps(tools)})
+                             + "\n" for query in queries), encoding="utf-8")
+    seed_ids = [sample_id for sample_id, _ in execution.seed_rows(seeds)]
+    # Existing checkpoints created before the new execution settings remain valid.
+    checkpoint = execution.Checkpoint(directory, raw, cfg, seeds)
+    checkpoint.save(seed_ids[-2], {"messages": [{"role": "user", "content": "fast-a"},
+                                              {"role": "assistant", "content": "Previously saved"}],
+                                  "tools": tools, "hops_taken": 3})
+    checkpoint.close()
+    cfg["engine"].update(sample_max_attempts=2, sample_retry_delay=0)
+    try:
+        with pytest.raises(RuntimeError, match="12 samples unfinished"):
+            execution.run_incremental(cfg, seeds, raw, directory)
+        rows = [json.loads(line) for line in raw.read_text(encoding="utf-8").splitlines()]
+        assert len(rows) == 2 and all(row["messages"] for row in rows)
+        assert openings["fast-a"] == 0 and openings["fast-b"] == 1
+        assert all(openings[query] == 2 for query in queries[:12])
+        failures = [json.loads(line) for line in (directory / "failures.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert len(failures) == 24
+        assert {entry["sample_id"] for entry in failures} == set(seed_ids[:12])
+        assert all(entry["error_type"] == "SampleGenerationError" and not entry["fatal"] for entry in failures)
+        assert sum(not entry["will_retry"] for entry in failures) == 12
+        log_text = "\n".join(path.read_text(encoding="utf-8") for path in directory.glob("attempt-*/worker-*/worker.log"))
+        assert "Early shutdown triggered" not in log_text
+        assert "Empty model response:" in log_text and "finish_reason=length" in log_text
+        assert "OpenTelemetry metrics are unavailable" not in log_text
+        assert "--- Logging error ---" not in log_text
+
+        # Once the model produces final answers, resume only the twelve failed
+        # seeds. The two already saved results are never generated again.
+        state["empty"] = False
+        cfg["engine"]["sample_max_attempts"] = 1
+        execution.run_incremental(cfg, seeds, raw, directory)
+        rows = [json.loads(line) for line in raw.read_text(encoding="utf-8").splitlines()]
+        assert len(rows) == 14 and all(row["hops_taken"] == 3 for row in rows)
+        assert openings["fast-a"] == 0 and openings["fast-b"] == 1
+        assert all(openings[query] == 3 for query in queries[:12])
+        assert len({next(m["content"] for m in row["messages"] if m["role"] == "user") for row in rows}) == 14
+    finally:
         server.shutdown()
         server.server_close()

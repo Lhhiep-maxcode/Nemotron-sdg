@@ -89,6 +89,8 @@ engine:
   resume: if_possible
   num_process: 2
   concurrency_per_process: 8
+  sample_max_attempts: 3
+  sample_retry_delay: 1.0
   # Keep the other original engine settings here too.
 ```
 
@@ -111,8 +113,10 @@ python pipeline.py --config config/pipeline.yaml --stage generate --num-process 
 Each conversation is checkpointed and appended to `output/raw.jsonl` as soon as it
 finishes, even if other conversations in the same DD batch are still running. Rows
 arrive in completion order and retain the original `messages`, `tools`, and configured
-metadata schema. Internal sample IDs stay in the checkpoint. A conversation that the
-original generator intentionally skips is recorded as complete without adding a raw row.
+metadata schema. Internal sample IDs stay in the checkpoint. Without a fixed
+`engine.num_samples`, a conversation that the original generator intentionally skips
+is recorded as complete without adding a raw row. In a fixed-size run, empty
+conversations are retried and remain unfinished unless a non-empty result completes.
 
 Press **Ctrl+C** to cancel. Re-run the same command to resume; completed samples are
 skipped and interrupted/failed samples restart from their beginning. On Linux, SIGTERM
@@ -133,7 +137,7 @@ Resume modes (`--resume` overrides `engine.resume`):
 - `always`: require an existing compatible checkpoint.
 - `never`: require an experiment without a checkpoint; use a new `exp_name` for a fresh run.
 
-You may change process count, concurrency, or DD batch size while resuming. You may
+You may change process count, concurrency, DD batch size, or sample retry settings while resuming. You may
 also increase `--limit` to process more rows from the same prepared seed file; generation
 limits select the first N seed rows before DD shuffles the pending rows. Changing the
 seed file or generation settings requires a new `exp_name`, preventing mixed results.
@@ -144,6 +148,56 @@ Only one generation writer can use an experiment at a time.
 `buffer_size` only controls DD batching; it no longer controls when raw rows are saved.
 Errors leave saved samples intact and return a failure so the next invocation can
 retry unfinished samples.
+
+### Sample failures and bounded retries
+
+An empty conversation in a fixed-size run used to raise directly into Data Designer.
+Several such failures could trip its non-retryable error-rate gate, abandon most
+remaining seeds in that worker, and ultimately produce a missing-Parquet error.
+The execution wrapper now handles empty conversations and insufficient tool hops
+independently, along with transient OpenAI-compatible API failures.
+
+`engine.sample_max_attempts` defaults to **3 total attempts per sample per invocation**,
+including the first attempt. `engine.sample_retry_delay` defaults to 1 second,
+multiplied by the failed attempt number (1 second, then 2 seconds). Each attempt
+starts with a fresh copy of the same seed/persona/tools and uses the same original
+conversation algorithm and quality requirements. The CLI can override the attempt cap:
+
+```bash
+python -u pipeline.py --config config/legal.yaml --stage generate --limit 60000 --sample-max-attempts 3 --resume if_possible --progress
+```
+
+After exhausting these attempts, the sample stays **unfinished** in the generation
+checkpoint; it is neither saved to raw nor counted as completed. The worker continues
+with other seeds. Data Designer may write an internal empty bookkeeping row in its
+own artifacts, but the SFT `raw.jsonl` output only receives accepted non-empty results.
+The parent tqdm bar advances only after those accepted results are committed.
+If samples remain unfinished at the end, the command still exits with an error and
+an accurate pending count; rerunning generation retries those seeds and skips saved
+ones. Retries are bounded, rather than continuing indefinitely.
+
+Every failed attempt is appended to `artifacts/generate/failures.jsonl`, with the
+sample ID, error type/message, attempt number, whether another attempt follows,
+and worker log path. The console prints the first ten failures, every hundredth
+failure thereafter, and every fatal failure; the file retains all entries across
+resumes. It is diagnostic history, not a list of currently unfinished samples.
+The SQLite checkpoint remains authoritative for completion.
+
+Authentication, invalid-request/model configuration, and programming errors continue
+to surface as fatal errors with their cause. The global Data Designer error gate is
+not disabled. Worker OpenTelemetry metrics listeners are disabled where supported,
+preventing the processes from all trying to bind the default metrics port.
+
+For responses with no content or tool calls, the worker log also reports model alias,
+`finish_reason`, completion-token count, and `max_tokens`, without recording the
+prompt or reasoning text. For example, `finish_reason=length` indicates a model output
+limit was reached and helps explain repeated empty answers. These retries do not
+guarantee success if the endpoint consistently returns unusable output.
+
+Existing checkpoints remain compatible. Stop the current run, update the code, and
+run `--stage generate --resume if_possible` with the original config/experiment/seeds.
+The retry keys are execution settings and may be added to that config; no
+`query_prep` rerun or new experiment is needed to apply this handling.
 
 ### Map raw samples to their original questions
 

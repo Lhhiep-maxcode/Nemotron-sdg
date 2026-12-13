@@ -171,6 +171,8 @@ engine:
 
   num_process: 64                                  # each process handles a shard of the prepared seeds
   concurrency_per_process: 8                      # simultaneous conversations per process
+  sample_max_attempts: 3                          # retry empty/incomplete conversations independently
+  sample_retry_delay: 1.0                         # seconds * attempt before the next sample attempt
   # max_parallel_workers: 8                        # legacy fallback if concurrency_per_process is absent
   # buffer_size: 100                               # DD batch size; completed samples save independently
 

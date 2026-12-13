@@ -24,10 +24,30 @@ from .progress import log, progress_bar
 
 SAMPLE_ID = "__retrieval_sdg_sample_id"
 EXECUTION_KEYS = {"resume", "artifact_path", "max_parallel_workers", "buffer_size",
-                  "num_process", "concurrency_per_process", "num_samples"}
+                  "num_process", "concurrency_per_process", "num_samples",
+                  "sample_max_attempts", "sample_retry_delay"}
 _sink = None
+_failure_sink = None
 _concurrency = 1
 _semaphore = None
+_sample_max_attempts = 3
+_sample_retry_delay = 1.0
+
+
+class SampleGenerationError(RuntimeError):
+    """An incomplete sample that may succeed when regenerated independently."""
+
+
+def retryable_sample_error(exc):
+    if isinstance(exc, SampleGenerationError):
+        return True
+    from openai import APIError
+    if not isinstance(exc, APIError):
+        return False
+    status = getattr(exc, "status_code", None)
+    # Connection/timeout/response-validation failures have no status. Persistent
+    # authentication, model-name, and invalid-request errors must remain visible.
+    return status is None or status in {408, 409, 422, 429} or status >= 500
 
 
 def fingerprint(cfg):
@@ -176,10 +196,24 @@ def publish_completed(result):
         _sink(result)
 
 
+def publish_failure(data, exc, attempt, maximum, will_retry):
+    if _failure_sink is not None:
+        _failure_sink(data[SAMPLE_ID], {"error_type": type(exc).__name__, "error": str(exc),
+            "attempt": attempt, "max_attempts": maximum, "will_retry": will_retry,
+            "fatal": not retryable_sample_error(exc)})
+
+
 def _publish_record(rec, cfg, events):
     row = export_row(rec, cfg)
     if cfg.get("engine", {}).get("num_samples") is not None and row is None:
-        raise RuntimeError("Empty conversation in a fixed-size run; sample remains unfinished for resume")
+        metadata = rec.get("conversation_metadata") or {}
+        try:
+            metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
+        except (ValueError, TypeError):
+            metadata = {}
+        reason = metadata.get("reason", "unknown") if isinstance(metadata, dict) else "unknown"
+        raise SampleGenerationError(f"Empty conversation in a fixed-size run (reason={reason}); "
+                                    "sample remains unfinished for resume")
     events.put(("sample", rec[SAMPLE_ID], row))
 
 
@@ -195,7 +229,7 @@ def _configure_worker_logging(log_path):
 
 
 def _worker(cfg, seed_path, artifact_path, count, concurrency, events, index):
-    global _sink, _concurrency, _semaphore
+    global _sink, _failure_sink, _concurrency, _semaphore, _sample_max_attempts, _sample_retry_delay
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # parent owns cancellation
     try:
         worker_path = Path(artifact_path)
@@ -212,7 +246,11 @@ def _worker(cfg, seed_path, artifact_path, count, concurrency, events, index):
             from retrieval_sdg.core.llm import configure_direct_clients
 
             _concurrency, _semaphore = concurrency, None
+            _sample_max_attempts = int(cfg.get("engine", {}).get("sample_max_attempts", 3))
+            _sample_retry_delay = float(cfg.get("engine", {}).get("sample_retry_delay", 1.0))
             _sink = lambda rec: _publish_record(rec, cfg, events)
+            _failure_sink = lambda sample_id, detail: events.put(("sample_error", sample_id,
+                {**detail, "worker": index, "worker_log": str(log_path)}))
             configure_direct_clients(_build_model_clients(cfg))
             cb = build_config_builder(cfg, Path(seed_path), concurrency=concurrency)
             providers = [dd.ModelProvider(**p) for p in cfg.get("providers", [])]
@@ -227,6 +265,8 @@ def _worker(cfg, seed_path, artifact_path, count, concurrency, events, index):
             _configure_worker_logging(log_path)
             options = {"non_inference_max_parallel_workers": concurrency,
                        "buffer_size": max(concurrency, int(cfg.get("engine", {}).get("buffer_size") or 100))}
+            if "otel_metrics_port" in RunConfig.model_fields:
+                options["otel_metrics_port"] = None  # workers cannot share the default listener port
             for key in ("display_tui", "progress_bar"):
                 if key in RunConfig.model_fields:
                     options[key] = False  # the parent owns the tqdm display
@@ -242,6 +282,7 @@ def _worker(cfg, seed_path, artifact_path, count, concurrency, events, index):
         events.put(("error", index, traceback.format_exc()))
     finally:
         _sink = None
+        _failure_sink = None
         events.close()
         events.join_thread()
 
@@ -267,6 +308,8 @@ def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
     enabled = bool(cfg.get("progress", True))
     num_process = int(eng.get("num_process", 1))
     concurrency = int(eng.get("concurrency_per_process", eng.get("max_parallel_workers", 4)))
+    if int(eng.get("sample_max_attempts", 3)) < 1 or float(eng.get("sample_retry_delay", 1.0)) < 0:
+        raise ValueError("sample_max_attempts must be positive and sample_retry_delay must be non-negative")
     if num_process < 1 or concurrency < 1 or (limit is not None and limit < 1):
         raise ValueError("num_process, concurrency_per_process, and limit must be positive")
     requested = eng.get("num_samples")
@@ -299,6 +342,8 @@ def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
                 checkpoint.done.difference_update(empty_ids)
         attempt = artifact_path / ("attempt-" + uuid.uuid4().hex)
         attempt.mkdir()
+        failures_path = artifact_path / "failures.jsonl"
+        failure_output = stack.enter_context(failures_path.open("a", encoding="utf-8", buffering=1))
         files = [stack.enter_context((attempt / f"seeds-{i}.jsonl").open("w", encoding="utf-8"))
                  for i in range(num_process)]
         counts = [0] * num_process
@@ -332,7 +377,8 @@ def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
         processes = {i: context.Process(target=_worker, args=(
             cfg, str(attempt / f"seeds-{i}.jsonl"), str(attempt / f"worker-{i}"),
             count, concurrency, events, i)) for i, count in enumerate(counts) if count}
-        errors, finished = [], set()
+        errors, finished, failed_ids = [], set(), set()
+        failure_count = 0
         last_update = time.monotonic()
         try:
             with _running_workers(processes.values()):
@@ -345,7 +391,8 @@ def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
                         if crashed:
                             raise RuntimeError(f"Generation workers exited unexpectedly: {crashed}; rerun to resume")
                         if enabled and time.monotonic() - last_update >= 5:
-                            bar.set_postfix_str(f"pending={len(pending)}, workers={len(processes) - len(finished)}")
+                            bar.set_postfix_str(f"pending={len(pending)}, failed={len(failed_ids)}, "
+                                                f"workers={len(processes) - len(finished)}")
                             last_update = time.monotonic()
                         continue
                     if kind == "sample":
@@ -354,15 +401,30 @@ def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
                         fresh = key in pending
                         checkpoint.save(key, value)
                         pending.discard(key)
+                        failed_ids.discard(key)
                         if fresh:
                             bar.update()
+                    elif kind == "sample_error":
+                        if key not in selected:
+                            raise RuntimeError(f"Unexpected failed sample ID: {key}")
+                        failure_count += 1
+                        if not value["will_retry"]:
+                            failed_ids.add(key)
+                        failure_output.write(json.dumps({"sample_id": key, "run_attempt": attempt.name,
+                            **value}, ensure_ascii=False) + "\n")
+                        if failure_count <= 10 or failure_count % 100 == 0 or value["fatal"]:
+                            state = "retrying" if value["will_retry"] else "left unfinished"
+                            log(f"[generate] sample {key}: {value['error_type']}: {value['error'][:500]} "
+                                f"(attempt {value['attempt']}/{value['max_attempts']}, {state}); "
+                                f"details={failures_path}")
                     elif kind == "status":
                         log(f"[generate] worker {key}: {value}")
                     else:
                         finished.add(key)
                         if kind == "error":
                             errors.append(value)
-                            log(f"[generate] worker {key} failed; saved samples retained")
+                            reason = str(value).strip().splitlines()[-1]
+                            log(f"[generate] worker {key} failed: {reason}; saved samples retained")
                 # A terminal event follows all sample events from that worker.
                 for process in processes.values():
                     process.join(timeout=5)
@@ -371,6 +433,7 @@ def run_incremental(cfg, seed_path, raw_path, artifact_path, limit=None):
             events.join_thread()
         missing = pending
         if errors or missing:
-            raise RuntimeError(f"{len(missing)} samples unfinished; rerun to resume.\n" + "\n".join(errors))
+            raise RuntimeError(f"{len(missing)} samples unfinished; rerun to resume. "
+                               f"Per-sample failures: {failures_path}\n" + "\n".join(errors))
         log(f"[generate] completed -> {raw_path}")
         return Path(raw_path)
